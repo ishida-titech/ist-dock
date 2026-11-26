@@ -115,8 +115,13 @@ pub struct SearchParams {
     pub chain_iters: usize,
     /// 代表ポーズの最終精密化の反復（厳密 f64 表面で厚く収束）。
     pub polish_iters: usize,
-    /// ポーズ RMSD クラスタリングの閾値（Å）。これ未満を同一モードとみなす。
+    /// **run 間のマージと最終出力**のポーズ RMSD クラスタリング閾値（Å）。これ未満を同一モードとみなす。
+    /// run 内のプールには使わない（そちらは `min_rmsd`）。AutoDock Vina も 2 段で別の基準を使う。
     pub cluster_rmsd: f64,
+    /// **run 内のプール**に保持するポーズを区別する RMSD 閾値（Å）。これ未満は同一とみなし、
+    /// エネルギーの良い側だけを残す。AutoDock Vina の `min_rmsd` に対応し、既定も同じ 1.0。
+    /// `cluster_rmsd`（run 間のマージ）と分けているのは、Vina が 2 段で別の基準を使うためである。
+    pub min_rmsd: f64,
     /// 出力・保持する最大モード数（Vina 流）。
     pub n_modes: usize,
     /// 最終精密化にかける代表モード数（≥ n_modes）。粗極小の near-native を精密化で救う漏斗を広げる。
@@ -176,6 +181,8 @@ impl Default for SearchParams {
             chain_iters: 35,
             polish_iters: 20,
             cluster_rmsd: 2.0,
+            // AutoDock Vina の min_rmsd と同じ既定。run 内のプールは run 間のマージより細かく刻む。
+            min_rmsd: 1.0,
             n_modes: 9,
             // 粗い near-native 代表が精密化で勝ちモードへ昇格する機会を増やすため、出力数よりやや広く
             // polish（ただし 20 まで深 polish するのは無駄＝12 で精度を保ちつつ polish コストを削減）。
@@ -566,7 +573,7 @@ fn single_run(
         let g = scratch_g.borrow();
         (g.scored_pos.clone(), g.inter)
     };
-    cluster_insert(&mut pool, cur.conf.clone(), cur_inter, cur_pos, params.cluster_rmsd, pool_cap);
+    cluster_insert(&mut pool, cur.conf.clone(), cur_inter, cur_pos, params.min_rmsd, pool_cap);
 
     // 診断トレース（trace 有効時のみ）。生成点のエネルギーは主カウンタを汚さない別 scratch で評価。
     let root_pivot = lig.root_pivot();
@@ -640,7 +647,7 @@ fn single_run(
             let g = scratch_g.borrow();
             (g.scored_pos.clone(), g.inter)
         };
-        cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.cluster_rmsd, pool_cap);
+        cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
         if patience > 0 {
             if res.energy < best_e - 1e-3 {
                 best_e = res.energy;
@@ -774,7 +781,7 @@ fn single_run_tpe(
             let g = scratch_g.borrow();
             (g.scored_pos.clone(), g.inter)
         };
-        cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.cluster_rmsd, pool_cap);
+        cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
         if trace {
             let (pos, rot, tors) = conf_generic(&res.conf, root_pivot, free_torsions);
             trace_rec.push(TraceRecord {
@@ -1069,7 +1076,7 @@ fn single_search_tpe_shared(
             let g = scratch_g.borrow();
             (g.scored_pos.clone(), g.inter)
         };
-        cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.cluster_rmsd, pool_cap);
+        cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
 
         // 局所チェーン: 非 warmup かつ competitive（初期 BFGS が best_so_far+margin 以下）な提案を Drift MC で
         // 精密化。チェーンの最良ポーズを観測に採用し、各局所最小は pool へ。best_e は起動判定に前提案までの値を使う。
@@ -1089,7 +1096,7 @@ fn single_search_tpe_shared(
                     let g = scratch_g.borrow();
                     (g.scored_pos.clone(), g.inter)
                 };
-                cluster_insert(&mut pool, cres.conf.clone(), c_inter, c_pos, params.cluster_rmsd, pool_cap);
+                cluster_insert(&mut pool, cres.conf.clone(), c_inter, c_pos, params.min_rmsd, pool_cap);
                 let accept = cres.energy < cur_e
                     || rng.r#gen::<f64>() < (-(cres.energy - cur_e) / chain_temp).exp();
                 if trace {
@@ -1356,5 +1363,36 @@ TORSDOF 0
             .collect();
         let reps = cluster_poses(&lig, cands, 2.0, 3);
         assert_eq!(reps.len(), 3);
+    }
+
+    /// run 内のプールの閾値 `min_rmsd` は run 間のマージの `cluster_rmsd` と別の既定値を持つ。
+    /// AutoDock Vina が 2 段で別の基準を使うのに合わせている。
+    #[test]
+    fn min_rmsd_defaults_to_one_angstrom_and_is_separate_from_cluster_rmsd() {
+        let p = SearchParams::default();
+        assert_eq!(p.min_rmsd, 1.0);
+        assert_eq!(p.cluster_rmsd, 2.0);
+    }
+
+    /// `cluster_insert`（run 内のプール）は与えた閾値で刻みの細かさが変わる。
+    /// 1.5 Å 離れた 2 ポーズは、閾値 1.0 では別、閾値 2.0 では同一になる。
+    #[test]
+    fn cluster_insert_granularity_follows_its_threshold() {
+        let mol = pdbqt::parse_str(LIG).unwrap();
+        let lig = LigandModel::new(&mol);
+        let conf = Conformation::identity(lig.n_torsions());
+        let a = vec![Vec3::new(0.0, 0.0, 0.0)];
+        let b = vec![Vec3::new(1.5, 0.0, 0.0)];
+
+        let mut pool: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
+        cluster_insert(&mut pool, conf.clone(), -5.0, a.clone(), 1.0, 10);
+        cluster_insert(&mut pool, conf.clone(), -4.0, b.clone(), 1.0, 10);
+        assert_eq!(pool.len(), 2, "閾値 1.0 Å では 1.5 Å 離れた 2 ポーズは別のモード");
+
+        let mut pool2: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
+        cluster_insert(&mut pool2, conf.clone(), -5.0, a, 2.0, 10);
+        cluster_insert(&mut pool2, conf, -4.0, b, 2.0, 10);
+        assert_eq!(pool2.len(), 1, "閾値 2.0 Å では同一のモードにまとめられる");
+        assert_eq!(pool2[0].1, -5.0, "同一とみなした場合はエネルギーの良い側が残る");
     }
 }

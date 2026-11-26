@@ -291,6 +291,7 @@ fn build_search_params(
         chain_iters: run.chain_iters,
         polish_iters: run.polish_iters,
         cluster_rmsd: run.cluster_rmsd,
+        min_rmsd: run.min_rmsd,
         n_modes: run.n_modes,
         polish_modes: run.polish_modes,
         early_stop_patience: run.early_stop_patience,

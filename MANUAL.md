@@ -318,7 +318,8 @@ scoring  = "grid"                # ★ 速度のため grid 推奨（既定は "
 | `polish_iters` | 20 | 代表ポーズの最終厳密 f64 精密化反復。 |
 | `polish_modes` | 9 | 最終精密化にかける代表モード数。 |
 | `n_modes` | 9 | 出力・保持する最大モード数（Vina 流マルチモデル）。 |
-| `cluster_rmsd` | 2.0 | ポーズ RMSD クラスタリング閾値（Å）。 |
+| `cluster_rmsd` | 2.0 | **run 間のマージと最終出力**のポーズ RMSD クラスタリング閾値（Å）。 |
+| `min_rmsd` | 1.0 | **run 内のプール**でポーズを区別する RMSD 閾値（Å）。AutoDock Vina の `min_rmsd` に対応し、既定も同じ。Vina は 2 段で別の基準を使うため分けている。 |
 | `early_stop_patience` | 0 | 早期停止（0=無効）。収束ベース停止はハード標的を退行させうるため opt-in。 |
 | `temp_init` / `temp_final` | 1.0 / 1.0 | Metropolis 温度（既定は固定温度。`init>final` で焼きなまし=opt-in）。 |
 | `intra_14_scale` | 0.0 | リガンド分子内エネルギーで **1-4 ペア**（結合グラフ距離がちょうど 3）に掛ける係数。**0.0 = AutoDock Vina と同じ規則**（1-4 を数えない）。1.0 にすると 1-4 を 1-5 以降と同じ重みで数える。 |

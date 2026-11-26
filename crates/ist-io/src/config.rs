@@ -273,9 +273,12 @@ pub struct RunOpts {
     /// 代表ポーズの最終精密化反復（厳密 f64 で厚く）。
     #[serde(default = "default_polish_iters")]
     pub polish_iters: usize,
-    /// ポーズ RMSD クラスタリング閾値（Å）。
+    /// **run 間のマージと最終出力**のポーズ RMSD クラスタリング閾値（Å）。
     #[serde(default = "default_cluster_rmsd")]
     pub cluster_rmsd: f64,
+    /// **run 内のプール**でポーズを区別する RMSD 閾値（Å）。AutoDock Vina の `min_rmsd` に対応。
+    #[serde(default = "default_min_rmsd")]
+    pub min_rmsd: f64,
     /// 保持・出力する最大モード数。
     #[serde(default = "default_n_modes")]
     pub n_modes: usize,
@@ -395,6 +398,7 @@ impl Default for RunOpts {
             chain_iters: default_chain_iters(),
             polish_iters: default_polish_iters(),
             cluster_rmsd: default_cluster_rmsd(),
+            min_rmsd: default_min_rmsd(),
             n_modes: default_n_modes(),
             polish_modes: default_polish_modes(),
             early_stop_patience: default_early_stop_patience(),
@@ -443,6 +447,10 @@ fn default_polish_iters() -> usize {
 }
 fn default_cluster_rmsd() -> f64 {
     2.0
+}
+fn default_min_rmsd() -> f64 {
+    // AutoDock Vina の min_rmsd と同じ既定。run 内のプールは run 間のマージより細かく刻む。
+    1.0
 }
 fn default_n_modes() -> usize {
     9
@@ -512,6 +520,23 @@ pub fn load(path: impl AsRef<Path>) -> Result<RunConfig, IoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// run 内のプールの閾値 `min_rmsd` は、run 間のマージの `cluster_rmsd` と
+    /// 独立に読み込まれる。AutoDock Vina が 2 段で別の基準を使うのに合わせている。
+    #[test]
+    fn min_rmsd_is_read_independently_from_cluster_rmsd() {
+        let d = RunOpts::default();
+        assert_eq!(d.min_rmsd, 1.0);
+        assert_eq!(d.cluster_rmsd, 2.0);
+
+        let c: RunOpts = toml::from_str("min_rmsd = 0.5").unwrap();
+        assert_eq!(c.min_rmsd, 0.5);
+        assert_eq!(c.cluster_rmsd, 2.0, "一方を指定しても他方は既定のまま");
+
+        let c2: RunOpts = toml::from_str("cluster_rmsd = 3.0").unwrap();
+        assert_eq!(c2.min_rmsd, 1.0);
+        assert_eq!(c2.cluster_rmsd, 3.0);
+    }
 
     #[test]
     fn parses_minimal() {

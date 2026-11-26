@@ -31,7 +31,8 @@ hunt_cap = 10.0      # 探索中の正エネルギー上限（Vina curl, 激突�
 # polish_iters = 20         # 代表ポーズの最終精密化反復（厳密 f64）
 # polish_modes = 9          # 精密化にかける代表モード数（≥ n_modes）
 # n_modes = 9               # 出力する最大モード数
-# cluster_rmsd = 2.0        # ポーズ RMSD クラスタリング閾値（Å）
+# cluster_rmsd = 2.0        # run 間のマージと最終出力のクラスタリング閾値（Å）
+# min_rmsd = 1.0            # run 内のプールでポーズを区別する閾値（Å）。Vina の min_rmsd と同じ
 # temp_init = 1.0           # Metropolis 温度（temp_init>temp_final で焼きなまし＝opt-in）
 # temp_final = 1.0
 # early_stop_patience = 0   # 0=無効。>0 で best 無改善が続けば run 打ち切り（易標的の短縮用）
