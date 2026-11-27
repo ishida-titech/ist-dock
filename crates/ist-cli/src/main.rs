@@ -491,7 +491,7 @@ fn cmd_screen(
     setup_thread_pinning(pin_threads);
     let rec = pdbqt::parse_file(receptor)
         .with_context(|| format!("failed to parse receptor: {}", receptor.display()))?;
-    let cfg = config::load(config_path)
+    let cfg = config::load_with_mode(config_path, search)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
     // 金属の配位時実効半径（config `[run] metal_coord_radius`、既定 1.2 ＝ Vina と同じ）。
     // グリッドと分子内 LUT がこの値を焼き込むので、**構築より前に**書き込む必要がある。
@@ -625,7 +625,9 @@ fn cmd_dock(
     let lig_text = std::fs::read_to_string(ligand)
         .with_context(|| format!("failed to read ligand: {}", ligand.display()))?;
     let lig_mol = pdbqt::parse_str(&lig_text)?;
-    let mut cfg = config::load(config_path)
+    // CLI --search を渡す。`[run]` で明示されていないキーには
+    // モード別既定（config::mode_defaults）が入る。明示値は常に優先。
+    let mut cfg = config::load_with_mode(config_path, search)
         .with_context(|| format!("failed to load config: {}", config_path.display()))?;
     if let Some(s) = seed {
         cfg.run.seed = s; // CLI --seed で config の seed を上書き
@@ -746,6 +748,15 @@ fn cmd_dock(
         lig.n_intra_pairs(),
         lig.n_intra_pairs_14()
     );
+    // モード別既定として注入された項目。**入ったときだけ出す**（入らない設定では無音）。
+    // 何が暗黙に決まったかをログに残さないと、測定条件を誤認する。
+    if !cfg.mode_defaults_applied.is_empty() {
+        println!(
+            "{:<30} : {}",
+            "Mode defaults applied",
+            cfg.mode_defaults_applied.join(", ")
+        );
+    }
     // 順位キー。**既定でも必ず出す。**
     println!(
         "{:<30} : {}",

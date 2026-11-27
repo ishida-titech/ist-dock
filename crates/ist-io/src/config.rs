@@ -32,6 +32,13 @@ pub struct RunConfig {
     /// スクリーニング（M3 `screen`）用パラメータ。
     #[serde(default)]
     pub screen: ScreenOpts,
+    /// [`parse_with_mode`] がモード別既定として注入したキーの一覧（`"key = value"` 形式）。
+    /// 設定ファイルには無い項目なので serde では読まない。表示・記録用。
+    #[serde(skip)]
+    pub mode_defaults_applied: Vec<String>,
+    /// [`parse_with_mode`] が解決した実効モード。`load`（モード別既定なし）では None。
+    #[serde(skip)]
+    pub effective_search: Option<SearchMode>,
 }
 
 /// `screen` 用パラメータ（既定値あり）。
@@ -574,10 +581,99 @@ fn default_grid_margin() -> f64 {
     2.0
 }
 
-/// TOML ファイルを読み込む。
+/// **モード別の既定値の表**。`[run]` のキー名 → TOML 値（リテラル文字列）。
+///
+/// ここに書いたキーは、設定ファイルで**明示されていない場合だけ**モード別の値になる。
+/// 明示された値は常に優先される。全モード共通の既定は各フィールドの `default_*` 関数で、
+/// この表に無いキーはそちらが効く。
+///
+/// **仕組みは `[run]` の全パラメータに使える**（キー名を足すだけ。フィールドごとの
+/// 分岐は不要）。注入は TOML の生ドキュメント段で行うので、型は serde が解釈する。
+///
+/// 現在の設定:
+/// - `n_runs`: tpe=1（局所チェーンで restart を代替）/ vina・qvina2=8（Vina の
+///   exhaustiveness と同予算）/ drift・drift_qvina2=60（軽い run の best-of-N）。
+///   `RunOpts::resolve_n_runs` と同じ値を返す（`mode_defaults_agree_with_resolve_n_runs`
+///   で検査する）。
+/// - `n_pool_modes`: tpe=40。tpe は `n_runs`=1 なので run 内プールの広さが保持集合を
+///   ほぼ決める。HOLOGAP tier F 3249 run の実測で、20→40 で sampling が
+///   37.9% (1230/3249) → 39.6% (1285/3249)（+55 run, p<1e-4）、top-1 は不変
+///   （累積 −4 run, 有意差なし）、CPU は +1.8%。出力枠 9 を埋める run が
+///   43.0% (1398/3249) → 82.3% (2674/3249) に増える。60 まで上げると利得は
+///   +9 run (p=0.064) で有意性を失うため 40 で止めた。
+///   Astex 85 標的 × 3 seed でも向きは一致（sampling +2 run、255 run では有意差なし）。
+pub fn mode_defaults(mode: SearchMode) -> &'static [(&'static str, &'static str)] {
+    match mode {
+        SearchMode::Tpe => &[("n_runs", "1"), ("n_pool_modes", "40")],
+        SearchMode::Vina | SearchMode::Qvina2 => &[("n_runs", "8")],
+        SearchMode::Drift | SearchMode::DriftQvina2 => &[("n_runs", "60")],
+    }
+}
+
+/// `[run]` で明示されていないキーにモード別既定を注入してから解釈する。
+///
+/// 実効モードは `cli_search`（CLI `--search`）> `[run] search` > `SearchMode::default()`
+/// の順で決まる。注入は生の TOML 値に対して行うため、[`mode_defaults`] にキー名を
+/// 足すだけで全パラメータに対応できる。
+pub fn parse_with_mode(
+    text: &str,
+    cli_search: Option<SearchMode>,
+) -> Result<RunConfig, IoError> {
+    let mut doc: toml::Value = toml::from_str(text)?;
+    // 実効モードの決定。`[run] search` は注入前の生値から読む。
+    let mode = match cli_search {
+        Some(m) => m,
+        None => doc
+            .get("run")
+            .and_then(|r| r.get("search"))
+            .cloned()
+            .map(|v| v.try_into::<SearchMode>())
+            .transpose()?
+            .unwrap_or_default(),
+    };
+    // `[run]` 節が無い設定ファイルもあるので、必要なら作る。
+    // `run` がテーブルでない設定は注入を飛ばし、下の deserialize にエラーを出させる
+    // （IoError::Config は toml::de::Error なので、ここで自前のメッセージは作れない）。
+    let mut applied = Vec::new();
+    if let Some(top) = doc.as_table_mut() {
+        let entry = top
+            .entry("run")
+            .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
+        if let Some(tbl) = entry.as_table_mut() {
+            for (k, v) in mode_defaults(mode) {
+                if tbl.contains_key(*k) {
+                    continue; // 明示値が常に優先
+                }
+                // リテラルを TOML 値として解釈する（`x = <v>` を 1 行パースする）。
+                let parsed: toml::Value =
+                    toml::from_str::<toml::value::Table>(&format!("x = {v}"))?
+                        .remove("x")
+                        .expect("直前に入れたキー");
+                tbl.insert((*k).to_string(), parsed);
+                applied.push(format!("{k} = {v}"));
+            }
+        }
+    }
+    let mut cfg: RunConfig = doc.try_into()?;
+    cfg.mode_defaults_applied = applied;
+    cfg.effective_search = Some(mode);
+    Ok(cfg)
+}
+
+/// TOML ファイルを読み込む。モード別既定は適用しない（後方互換）。
+/// モード別既定を効かせるには [`load_with_mode`] を使う。
 pub fn load(path: impl AsRef<Path>) -> Result<RunConfig, IoError> {
     let text = std::fs::read_to_string(path)?;
     Ok(toml::from_str(&text)?)
+}
+
+/// TOML ファイルを読み込み、`[run]` の未指定キーにモード別既定を注入する。
+pub fn load_with_mode(
+    path: impl AsRef<Path>,
+    cli_search: Option<SearchMode>,
+) -> Result<RunConfig, IoError> {
+    let text = std::fs::read_to_string(path)?;
+    parse_with_mode(&text, cli_search)
 }
 
 #[cfg(test)]
@@ -675,6 +771,78 @@ mod tests {
         assert_eq!(cfg.run.n_pool_modes, 20);
         assert_eq!(cfg.run.polish_modes, 20);
         assert_eq!(cfg.run.n_output_modes, 20);
+    }
+
+    /// モード別既定は `[run]` の未指定キーにだけ入り、明示値は常に優先される。
+    #[test]
+    fn mode_defaults_fill_only_unset_keys() {
+        let base = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n";
+        // tpe（既定モード）: n_runs=1 と n_pool_modes=40 が入る
+        let c = parse_with_mode(base, None).unwrap();
+        assert_eq!(c.effective_search, Some(SearchMode::Tpe));
+        assert_eq!(c.run.n_runs, Some(1));
+        assert_eq!(c.run.n_pool_modes, 40);
+        assert_eq!(c.mode_defaults_applied.len(), 2);
+
+        // drift: n_runs=60 だけ入り、n_pool_modes は全モード共通の既定 20 のまま
+        let c = parse_with_mode(base, Some(SearchMode::Drift)).unwrap();
+        assert_eq!(c.run.n_runs, Some(60));
+        assert_eq!(c.run.n_pool_modes, 20, "drift には n_pool_modes のモード別既定が無い");
+
+        // 明示値はモード別既定より優先される
+        let c = parse_with_mode(
+            &format!("{base}[run]\nn_pool_modes = 9\nn_runs = 3\n"),
+            Some(SearchMode::Tpe),
+        )
+        .unwrap();
+        assert_eq!(c.run.n_pool_modes, 9);
+        assert_eq!(c.run.n_runs, Some(3));
+        assert!(c.mode_defaults_applied.is_empty(), "明示されたので注入しない");
+    }
+
+    /// 実効モードは CLI > `[run] search` > 既定 の順で決まる。
+    #[test]
+    fn effective_mode_precedence() {
+        let base = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n";
+        let c = parse_with_mode(&format!("{base}[run]\nsearch = \"vina\"\n"), None).unwrap();
+        assert_eq!(c.effective_search, Some(SearchMode::Vina));
+        assert_eq!(c.run.n_runs, Some(8), "vina のモード別既定");
+
+        // CLI が config の search に勝つ
+        let c = parse_with_mode(
+            &format!("{base}[run]\nsearch = \"vina\"\n"),
+            Some(SearchMode::Drift),
+        )
+        .unwrap();
+        assert_eq!(c.effective_search, Some(SearchMode::Drift));
+        assert_eq!(c.run.n_runs, Some(60));
+    }
+
+    /// `[run]` 節が無い設定でもモード別既定が入る。
+    #[test]
+    fn mode_defaults_work_without_run_section() {
+        let c = parse_with_mode("[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n",
+                                Some(SearchMode::Tpe)).unwrap();
+        assert_eq!(c.run.n_pool_modes, 40);
+        assert_eq!(c.run.n_runs, Some(1));
+    }
+
+    /// 表の n_runs と、従来からある `resolve_n_runs` が同じ値を返すこと。
+    /// 二重管理になっているので、食い違えば検査で落ちる。
+    #[test]
+    fn mode_defaults_agree_with_resolve_n_runs() {
+        for m in [SearchMode::Tpe, SearchMode::Drift, SearchMode::DriftQvina2,
+                  SearchMode::Qvina2, SearchMode::Vina] {
+            let from_table: usize = mode_defaults(m)
+                .iter()
+                .find(|(k, _)| *k == "n_runs")
+                .expect("全モードに n_runs の既定がある")
+                .1
+                .parse()
+                .unwrap();
+            let empty = RunOpts::default();
+            assert_eq!(from_table, empty.resolve_n_runs(m), "{m:?}");
+        }
     }
 
     /// 最終順位キーは `rank_key` で切り替わる。未指定なら旧設定 `rank_by_objective` を尊重。

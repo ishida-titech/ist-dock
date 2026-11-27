@@ -19,6 +19,10 @@ CFG = ROOT / "crates/ist-io/src/config.rs"
 MAN = ROOT / "MANUAL.md"
 
 # 値がソースから直接読めない項目の期待値。空文字 = 検査しない（理由を併記）。
+# モード別既定を持つキー（config.rs の mode_defaults）は別扱いにする:
+#   MANUAL が「モード別」と書いていれば mode_defaults にそのキーがあることを検査し、
+#   数値を書いていれば（モード別既定があるのに固定値を書いている＝古い）NG にする。
+MODE_MARK = "モード別"
 EXPECT = {
     "n_runs": "",            # None（モード別。resolve_n_runs で解決）
     "scoring": "grid",       # Scoring::default()
@@ -29,6 +33,15 @@ EXPECT = {
 }
 # 既定値表以外の表にも同名のキーが出るため、既定値表の範囲だけを見る
 TABLE_START = "### `[run]` パラメータと既定値"
+
+
+def mode_default_keys():
+    """config.rs の mode_defaults 関数が扱うキー名の集合"""
+    src = CFG.read_text(encoding="utf-8")
+    m = re.search(r"pub fn mode_defaults\(.*?\n\}", src, re.S)
+    if not m:
+        sys.exit("config.rs に mode_defaults が無い（検査の前提が崩れている）")
+    return set(re.findall(r'\("(\w+)",\s*"', m.group(0)))
 
 
 def source_defaults():
@@ -70,8 +83,19 @@ def norm(x):
 
 def main():
     src, rows = source_defaults(), manual_rows()
+    mkeys = mode_default_keys()
     ng, checked, skipped = [], 0, []
     for key, man_val in rows:
+        # モード別既定を持つキー: MANUAL と mode_defaults の整合だけを見る
+        if key in mkeys or MODE_MARK in man_val:
+            checked += 1
+            if key in mkeys and MODE_MARK in man_val:
+                skipped.append((key, f"モード別既定あり（mode_defaults に登録済み）"))
+            elif key in mkeys:
+                ng.append((key, norm(man_val), f"モード別（mode_defaults に {key} がある）"))
+            else:
+                ng.append((key, norm(man_val), "mode_defaults に登録が無い"))
+            continue
         want = EXPECT.get(key, src.get(key))
         if want is None:
             skipped.append((key, "config.rs に既定が見つからない"))
