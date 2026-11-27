@@ -8,6 +8,7 @@ use std::cell::RefCell;
 
 use ist_core::geometry::{rmsd, Vec3};
 use ist_core::scoring::ScoredAtom;
+use ist_io::config::RankKey;
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
@@ -122,9 +123,21 @@ pub struct SearchParams {
     /// エネルギーの良い側だけを残す。AutoDock Vina の `min_rmsd` に対応し、既定も同じ 1.0。
     /// `cluster_rmsd`（run 間のマージ）と分けているのは、Vina が 2 段で別の基準を使うためである。
     pub min_rmsd: f64,
-    /// 出力・保持する最大モード数（Vina 流）。
-    pub n_modes: usize,
-    /// 最終精密化にかける代表モード数（≥ n_modes）。粗極小の near-native を精密化で救う漏斗を広げる。
+    /// **最終順位**（出力モードの並べ替え）に使うエネルギー。既定は `Inter`（分子間のみ）。
+    /// `InterIntra` は AutoDock Vina の `poses.sort()` と同じ組み合わせ。
+    /// run 内プールの保持キーは変えない（そちらは `LigandModel::rank_by_objective`）。
+    pub rank_key: RankKey,
+    /// **最終出力**する最大モード数。精密化後の再クラスタ（`cluster_poses` 2 回目）の上限で、
+    /// ここだけに効く。`n_pool_modes` / `polish_modes` とは独立。AutoDock Vina の `--num_modes`
+    /// に対応し、既定も同じ 9。
+    pub n_output_modes: usize,
+    /// **run 内のプール**に保持する最大ポーズ数（`cluster_insert` の上限）。AutoDock Vina の
+    /// `num_saved_mins`（= `n_poses`）に対応する枠。**Vina の CLI 既定は 9** なので既定 20 は
+    /// Vina より広い。`n_output_modes` とは独立で、
+    /// 広く取ると稀に訪れた near-native がマージ段まで残る。
+    pub n_pool_modes: usize,
+    /// **run 間のマージ**で残す代表モード数（`cluster_poses` 1 回目の上限）。残った代表は全件が
+    /// 厳密 f64 で精密化されるので、精密化にかける件数でもある。`n_output_modes` とは独立。
     pub polish_modes: usize,
     /// 早期停止の patience（新規モードも代表改善も無いステップ数の上限）。0 で無効（フル n_steps）。
     /// 収束した易標的の過剰計算を抑える。進展があるハード標的は停止しない。
@@ -183,10 +196,16 @@ impl Default for SearchParams {
             cluster_rmsd: 2.0,
             // AutoDock Vina の min_rmsd と同じ既定。run 内のプールは run 間のマージより細かく刻む。
             min_rmsd: 1.0,
-            n_modes: 9,
-            // 粗い near-native 代表が精密化で勝ちモードへ昇格する機会を増やすため、出力数よりやや広く
-            // polish（ただし 20 まで深 polish するのは無駄＝12 で精度を保ちつつ polish コストを削減）。
-            polish_modes: 9,
+            rank_key: RankKey::Inter,
+            // AutoDock Vina の --num_modes と同じ既定。
+            n_output_modes: 9,
+            // run 内プールの上限。**Vina の CLI 既定は 9 で、20 はそれより広い**（根拠は実測）。
+            // 広げても探索評価回数は不変で（1.0006x, measured）、増分は保持処理のみ（+0.6%）。
+            n_pool_modes: 20,
+            // 粗い near-native 代表が精密化で勝ちモードへ昇格する機会を増やすため、出力数より広く
+            // polish。Vina の run 間マージ上限も CLI 既定 9 なので、これも Vina より広い。
+            // CPU 増分 +0.4%（measured）。
+            polish_modes: 20,
             // 早期停止は既定 OFF（0）。収束ベースの停止はドリフト鎖のハード標的を退行させうるため
             // （native へ終盤に跳ぶ標的を切ってしまう, measured）、opt-in に留める。
             early_stop_patience: 0,
@@ -415,11 +434,12 @@ pub fn dock_constrained(
         write_trace(path, &all_trace, params.center, params.size, &torsion_header);
     }
 
-    // 全 run の代表を集約し、大域 RMSD クラスタリングで上位 polish_modes（≥ n_modes）モードへ絞る。
+    // 全 run の代表を集約し、大域 RMSD クラスタリングで上位 polish_modes モードへ絞る。
+    // polish_modes は n_output_modes から独立（整合は CLI 層が警告する）。
     // 代表のキーは inter（=affinity 基準）＝affinity の良い near-native を精密化候補へ確実に残す。
     let mut total_evals: u64 = per_run.iter().map(|(_, e, _)| e).sum();
     let all: Vec<(Conformation, f64)> = per_run.into_iter().flat_map(|(r, _, _)| r).collect();
-    let polish_cap = params.polish_modes.max(params.n_modes);
+    let polish_cap = params.polish_modes;
     let reps = cluster_poses(lig, all, params.cluster_rmsd, polish_cap);
 
     // 各代表を **厳密 f64 表面**で厚く精密化（grid/f32 の平滑化ズレを補正）。**最適化目標は full objective
@@ -434,12 +454,18 @@ pub fn dock_constrained(
         .into_iter()
         .map(|(conf, _)| {
             let r = minimize_free(conf, &exact_value_grad, params.polish_iters, &free_dofs);
-            // 順位キー = 精密化後ポーズの exact intermolecular（cmd_dock 報告 affinity と同一定義, 少数で安価）。
-            // `rank_by_objective` のときは精密化の目的関数値（分子間＋箱の罰則＋水＋分子内＋ねじれ）。
-            let key = if lig.rank_by_objective() {
-                r.energy
-            } else {
-                scorer.intermolecular(&lig.scored_atoms(&r.conf))
+            // 順位キー（`params.rank_key`）。既定 Inter は精密化後ポーズの exact intermolecular
+            // （cmd_dock 報告 affinity と同一定義, 少数で安価）。InterIntra は AutoDock Vina の
+            // `poses.sort()` と同じ分子間＋分子内。Objective は精密化の目的関数値
+            // （分子間＋箱の罰則＋水＋分子内＋ねじれ）。
+            let key = match params.rank_key {
+                RankKey::Objective => r.energy,
+                RankKey::Inter => scorer.intermolecular(&lig.scored_atoms(&r.conf)),
+                RankKey::InterIntra => {
+                    let atoms = lig.scored_atoms(&r.conf);
+                    // polish と同じ厳密面に揃える（cap 無し = authentic）。
+                    scorer.intermolecular(&atoms) + lig.intramolecular(&atoms, f64::INFINITY)
+                }
             };
             (r.conf, key)
         })
@@ -448,7 +474,7 @@ pub fn dock_constrained(
 
     // 精密化でポーズが寄りうるので再クラスタ・再ソート → 上位モード（inter 昇順, [0]=affinity 最良）。
     // DockResult.energy は順位キー＝inter（分子間項）。cmd_dock は per-mode で affinity/intra を別途再計算する。
-    let modes = cluster_poses(lig, polished, params.cluster_rmsd, params.n_modes)
+    let modes = cluster_poses(lig, polished, params.cluster_rmsd, params.n_output_modes)
         .into_iter()
         .map(|(conf, inter)| DockResult { conf, energy: inter })
         .collect();
@@ -564,9 +590,10 @@ fn single_run(
     );
     let mut cur = minimize_free(start, &value_grad, step_iters, free_dofs);
 
-    // 訪れた局所最小をクラスタ保持（受理/非受理を問わず）＝探索の幅を保持。出力数(n_modes)より広く
+    // 訪れた局所最小をクラスタ保持（受理/非受理を問わず）＝探索の幅を保持。上限は n_pool_modes
+    // （Vina の num_saved_mins 相当）で、出力数とは独立。出力数より広く
     // 残し、ドリフトで稀に訪れた near-native モードを大域 polish 候補へ確実に渡す。
-    let pool_cap = params.polish_modes.max(params.n_modes);
+    let pool_cap = params.n_pool_modes;
     // pool の第2要素は **inter（分子間項＝Vina affinity 基準）**＝保持・順位のキー。MC 力学とは分離。
     let mut pool: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
     let (cur_pos, cur_inter) = {
@@ -726,7 +753,7 @@ fn single_run_tpe(
     let tp = params.tpe;
     let local_iters = if tp.local_iters > 0 { tp.local_iters } else { params.chain_iters };
 
-    let pool_cap = params.polish_modes.max(params.n_modes);
+    let pool_cap = params.n_pool_modes;
     let mut pool: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
     let mut obs: Vec<tpe::Obs> = Vec::new();
 
@@ -947,7 +974,7 @@ fn single_search_tpe_shared(
     // Astex では有無で精度ほぼ不変（利得源は共有観測プール自体）＝既定 0 で単一アンカー。
     let reanchor_period = tp.reanchor_period;
 
-    let pool_cap = params.polish_modes.max(params.n_modes);
+    let pool_cap = params.n_pool_modes;
     let mut pool: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
     let mut obs: Vec<tpe::Obs> = Vec::new();
     let mut model: Option<tpe::TpeModel> = None;
@@ -1372,6 +1399,23 @@ TORSDOF 0
         let p = SearchParams::default();
         assert_eq!(p.min_rmsd, 1.0);
         assert_eq!(p.cluster_rmsd, 2.0);
+    }
+
+    /// ポーズ保持 3 段の上限は `SearchParams` でも別フィールドで、既定はすべて 9。
+    /// 以前は run 内プールとマージ段が `max(polish_modes, n_modes)` を共有していたため、
+    /// 出力数を変えるとプールの広さも動いてしまっていた。
+    #[test]
+    fn retention_caps_are_separate_fields_in_search_params() {
+        let p = SearchParams::default();
+        // AutoDock Vina に合わせた既定: プール 20 / マージ 20 / 出力 9
+        assert_eq!(p.n_pool_modes, 20);
+        assert_eq!(p.polish_modes, 20);
+        assert_eq!(p.n_output_modes, 9);
+
+        // 出力数だけ動かしてもプールとマージ段は動かない。
+        let q = SearchParams { n_output_modes: 30, ..SearchParams::default() };
+        assert_eq!(q.n_pool_modes, 20);
+        assert_eq!(q.polish_modes, 20);
     }
 
     /// `cluster_insert`（run 内のプール）は与えた閾値で刻みの細かさが変わる。

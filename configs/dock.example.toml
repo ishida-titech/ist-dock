@@ -29,8 +29,10 @@ hunt_cap = 10.0      # 探索中の正エネルギー上限（Vina curl, 激突�
 # --- 以下は既定で十分。必要時のみ調整 ---
 # chain_iters = 35          # drift/qvina2 の各ステップ局所最適化反復（浅く保ち広く探索。vina は無視）
 # polish_iters = 20         # 代表ポーズの最終精密化反復（厳密 f64）
-# polish_modes = 9          # 精密化にかける代表モード数（≥ n_modes）
-# n_modes = 9               # 出力する最大モード数
+# n_pool_modes = 20         # run 内プールに保持する最大ポーズ数（Vina の num_saved_mins 相当。Vina の CLI 既定は 9）
+# polish_modes = 20         # run 間マージで残す代表モード数（= 厳密 f64 で精密化する件数。Vina の CLI 既定は 9）
+# n_output_modes = 9        # 最終出力する最大モード数（Vina の --num_modes と同じ既定）
+# rank_key = "inter"        # 最終順位のキー。inter（既定）/ inter_intra（Vina の poses.sort() と同じ）/ objective
 # cluster_rmsd = 2.0        # run 間のマージと最終出力のクラスタリング閾値（Å）
 # min_rmsd = 1.0            # run 内のプールでポーズを区別する閾値（Å）。Vina の min_rmsd と同じ
 # temp_init = 1.0           # Metropolis 温度（temp_init>temp_final で焼きなまし＝opt-in）

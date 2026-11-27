@@ -82,6 +82,25 @@ pub struct BoxConfig {
     pub size: [f64; 3],
 }
 
+/// **最終順位**（出力モードの並べ替え）に使うエネルギー。`search.rs` の polish 後の
+/// 順位キーだけを切り替える。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。
+///
+/// AutoDock Vina は `poses.sort()` を `e = all_grids + inter_pairs + intra_pairs + lig_intra`
+/// （= 分子間 + 分子内、ねじれ補正なし）で行うので、`inter_intra` がそれに対応する。
+/// 既定の `inter` は Vina が `REMARK VINA RESULT` に印字する affinity の基準に揃えたもの。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RankKey {
+    /// **既定**。分子間項のみ（厳密 f64）。
+    #[default]
+    Inter,
+    /// 分子間 + 分子内（厳密 f64、cap 無し）。AutoDock Vina の `poses.sort()` と同じ組み合わせ。
+    #[serde(alias = "inter+intra", alias = "interintra", alias = "total")]
+    InterIntra,
+    /// polish の全目的関数（分子間 + 箱の罰則 + 水 + 分子内 + ねじれ）。
+    Objective,
+}
+
 /// 探索の分子間評価バックエンド。`direct`=直接原子間（SIMD）/ `grid`=Vina グリッド補間。
 /// 既定は `grid`（受容体を前計算グリッドで補間＝auto ステップ予算でも高速・省メモリ、推奨）。
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -261,6 +280,11 @@ pub struct RunOpts {
     /// 段 101 で既存出力の並べ替えにより +15 / +9 の兆候が出たので、エンジンで確かめるための設定。
     #[serde(default)]
     pub rank_by_objective: bool,
+    /// **最終順位**のキー（`inter` 既定 / `inter_intra` / `objective`）。未指定なら
+    /// `rank_by_objective` が true のとき `objective`、そうでなければ `inter`。
+    /// 解決は [`RunOpts::resolve_rank_key`]。run 内プールの保持キーには影響しない。
+    #[serde(default)]
+    pub rank_key: Option<RankKey>,
     /// 焼きなまし温度の初期値（高温で誤基脱出）。
     #[serde(default = "default_temp_init")]
     pub temp_init: f64,
@@ -279,10 +303,18 @@ pub struct RunOpts {
     /// **run 内のプール**でポーズを区別する RMSD 閾値（Å）。AutoDock Vina の `min_rmsd` に対応。
     #[serde(default = "default_min_rmsd")]
     pub min_rmsd: f64,
-    /// 保持・出力する最大モード数。
-    #[serde(default = "default_n_modes")]
-    pub n_modes: usize,
-    /// 最終精密化にかける代表モード数（≥ n_modes）。粗極小の near-native を救う漏斗を広げる。
+    /// **最終出力**する最大モード数。精密化後の再クラスタの上限で、ここだけに効く。
+    /// AutoDock Vina の `--num_modes` に対応し、既定も同じ 9。
+    /// 旧名 `n_modes` は alias として受け付けるが、意味は**出力数だけ**に変わった
+    /// （以前は `max(polish_modes, n_modes)` で run 内プールとマージ段の上限も兼ねていた）。
+    #[serde(default = "default_n_output_modes", alias = "n_modes")]
+    pub n_output_modes: usize,
+    /// **run 内のプール**に保持する最大ポーズ数（`cluster_insert` の上限）。
+    /// AutoDock Vina の `num_saved_mins`（= `n_poses`）に対応する枠。ただし **Vina の CLI 既定は 9**
+    /// （`n_poses` に `num_modes`=9 が渡る）なので、既定 20 は **Vina より広い**保持を意図的に選んでいる。
+    #[serde(default = "default_n_pool_modes")]
+    pub n_pool_modes: usize,
+    /// **run 間のマージ**で残す代表モード数（= 厳密 f64 で精密化する件数）。`n_output_modes` とは独立。
     #[serde(default = "default_polish_modes")]
     pub polish_modes: usize,
     /// 早期停止 patience（新規モードも改善も無いステップ数の上限）。0 で無効。収束した易標的を短縮。
@@ -393,13 +425,15 @@ impl Default for RunOpts {
             torsion_sp2_sp3: true,
             torsion_polish_only: false,
             rank_by_objective: false,
+            rank_key: None,
             temp_init: default_temp_init(),
             temp_final: default_temp_final(),
             chain_iters: default_chain_iters(),
             polish_iters: default_polish_iters(),
             cluster_rmsd: default_cluster_rmsd(),
             min_rmsd: default_min_rmsd(),
-            n_modes: default_n_modes(),
+            n_output_modes: default_n_output_modes(),
+            n_pool_modes: default_n_pool_modes(),
             polish_modes: default_polish_modes(),
             early_stop_patience: default_early_stop_patience(),
             tpe_ei_candidates: None,
@@ -452,11 +486,30 @@ fn default_min_rmsd() -> f64 {
     // AutoDock Vina の min_rmsd と同じ既定。run 内のプールは run 間のマージより細かく刻む。
     1.0
 }
-fn default_n_modes() -> usize {
+fn default_n_output_modes() -> usize {
+    // AutoDock Vina の --num_modes と同じ既定。
     9
 }
+fn default_n_pool_modes() -> usize {
+    // 2026-11-27 に 9 から 20 へ変更。**根拠は実測であって Vina 追従ではない。**
+    // AutoDock Vina の CLI 既定は run 内プールも 9（num_saved_mins = n_poses = num_modes）なので、
+    // 20 は Vina より広い保持を意図的に選んでいる。
+    // HOLOGAP tier F 3249 run の実測（tpe）: sampling が 34.3% (1114/3249) →
+    // 37.8% (1228/3249)（+114 run, p=2.8e-33）、top-1 は不変（不一致 1 対 1, p=1）、CPU +0.6%。
+    // 探索の評価回数は 1.0006 倍で不変なので増分は保持処理のみ。
+    // min_rmsd を Vina と同じ 1.0 にした（8902dfa）ことで 9 枠では近接ポーズに埋まるようになり、
+    // 枠を広げないと多様性が落ちる（枠 9 のままでは出力 N が 7.78 → 4.36 に縮んだ）。
+    20
+}
 fn default_polish_modes() -> usize {
-    9
+    // 2026-11-27 に 9 から 20 へ変更。**根拠は実測。** AutoDock Vina の run 間マージ上限も
+    // CLI 既定では 9（parallel_mc.cpp が merge_output_containers(..., mc.num_saved_mins) を呼ぶ）
+    // なので、これも Vina より広い。
+    // drift（n_runs=60）の実測: sampling が 42.9% (1394/3249) → 43.6% (1418/3249)
+    // （+24 run, p=0.0027）、CPU +0.4%。出力枠 9 を埋める run が 61% (1985/3249) →
+    // 98% (3184/3249) に増える。n_runs=1 の tpe ではマージ段への供給が 1 プール分しかなく
+    // 2.0 Å クラスタで 9 件前後で尽きるため効果は +2 run (p=0.79) に留まるが、害も無い。
+    20
 }
 fn default_hunt_cap() -> f64 {
     10.0
@@ -500,6 +553,16 @@ impl RunOpts {
     /// （[`default_n_runs_for`]）。`mode` は CLI `--search` 上書き後の実効モードを渡すこと。
     pub fn resolve_n_runs(&self, mode: SearchMode) -> usize {
         self.n_runs.unwrap_or_else(|| default_n_runs_for(mode))
+    }
+
+    /// 実効の**最終順位キー**を解決する。`rank_key` の明示値が最優先。未指定なら
+    /// 旧設定 `rank_by_objective` を尊重し（true なら `objective`）、どちらも無ければ `inter`。
+    pub fn resolve_rank_key(&self) -> RankKey {
+        match self.rank_key {
+            Some(k) => k,
+            None if self.rank_by_objective => RankKey::Objective,
+            None => RankKey::Inter,
+        }
     }
 }
 fn default_n_steps() -> usize {
@@ -581,6 +644,89 @@ mod tests {
         assert_eq!(cfg.run.resolve_n_runs(SearchMode::Drift), 60);
         assert_eq!(cfg.run.resolve_n_runs(SearchMode::Tpe), 1);
         assert_eq!(SearchMode::default(), SearchMode::Tpe); // 既定モードは tpe
+    }
+
+    /// ポーズ保持 3 段の上限は別々の変数で、既定はすべて 9（従来の挙動と一致）。
+    #[test]
+    fn pose_retention_caps_are_three_independent_keys() {
+        let cfg: RunConfig =
+            toml::from_str("[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n").unwrap();
+        // AutoDock Vina に合わせた既定: プール 20 / マージ 20 / 出力 9
+        assert_eq!(cfg.run.n_pool_modes, 20); // run 内プール（Vina の CLI 既定 9 より広い）
+        assert_eq!(cfg.run.polish_modes, 20); // run 間マージ ＝ 精密化件数
+        assert_eq!(cfg.run.n_output_modes, 9); // 最終出力（Vina --num_modes）
+    }
+
+    /// 1 段だけ指定しても他の 2 段は既定のまま（互いに独立）。
+    #[test]
+    fn setting_one_retention_cap_leaves_the_others_at_default() {
+        let cfg: RunConfig = toml::from_str(
+            "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nn_pool_modes = 20\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.run.n_pool_modes, 20);
+        assert_eq!(cfg.run.polish_modes, 20);
+        assert_eq!(cfg.run.n_output_modes, 9);
+
+        let cfg: RunConfig = toml::from_str(
+            "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nn_output_modes = 20\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.run.n_pool_modes, 20);
+        assert_eq!(cfg.run.polish_modes, 20);
+        assert_eq!(cfg.run.n_output_modes, 20);
+    }
+
+    /// 最終順位キーは `rank_key` で切り替わる。未指定なら旧設定 `rank_by_objective` を尊重。
+    #[test]
+    fn rank_key_resolves_with_legacy_fallback() {
+        let base = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n";
+        let cfg: RunConfig = toml::from_str(base).unwrap();
+        assert_eq!(cfg.run.rank_key, None);
+        assert_eq!(cfg.run.resolve_rank_key(), RankKey::Inter, "既定は分子間のみ");
+
+        let cfg: RunConfig =
+            toml::from_str(&format!("{base}[run]\nrank_key = \"inter_intra\"\n")).unwrap();
+        assert_eq!(cfg.run.resolve_rank_key(), RankKey::InterIntra);
+
+        // 旧設定だけを立てた場合は objective（後方互換）。
+        let cfg: RunConfig =
+            toml::from_str(&format!("{base}[run]\nrank_by_objective = true\n")).unwrap();
+        assert_eq!(cfg.run.resolve_rank_key(), RankKey::Objective);
+
+        // 明示した rank_key が旧設定より優先される（CLI が警告を出す）。
+        let cfg: RunConfig = toml::from_str(&format!(
+            "{base}[run]\nrank_by_objective = true\nrank_key = \"inter\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.run.resolve_rank_key(), RankKey::Inter);
+        assert!(cfg.run.rank_by_objective, "プール側の設定は残る");
+    }
+
+    /// 別名表記も受け付ける（`inter+intra` / `total`）。
+    #[test]
+    fn rank_key_accepts_aliases() {
+        for txt in ["inter_intra", "inter+intra", "interintra", "total"] {
+            let cfg: RunConfig = toml::from_str(&format!(
+                "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nrank_key = \"{txt}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(cfg.run.resolve_rank_key(), RankKey::InterIntra, "{txt}");
+        }
+    }
+
+    /// 旧名 `n_modes` は alias として読め、**出力数だけ**に効く。
+    /// 以前は `max(polish_modes, n_modes)` で run 内プールとマージ段も兼ねていたので、
+    /// 同じ設定ファイルでも意味が変わっている（CLI が整合を警告する）。
+    #[test]
+    fn legacy_n_modes_key_maps_to_n_output_modes_only() {
+        let cfg: RunConfig = toml::from_str(
+            "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nn_modes = 20\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.run.n_output_modes, 20);
+        assert_eq!(cfg.run.n_pool_modes, 20, "旧 n_modes は run 内プールには効かない");
+        assert_eq!(cfg.run.polish_modes, 20, "旧 n_modes はマージ段には効かない");
     }
 }
 

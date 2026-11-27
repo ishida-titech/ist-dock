@@ -278,13 +278,42 @@ fn build_search_params(
     qvina_cos_override: Option<f64>,
     uniform_start: bool,
 ) -> SearchParams {
+    let n_runs = run.resolve_n_runs(mode);
+    // 旧設定 rank_by_objective と新設定 rank_key が食い違う場合、rank_key を優先する。
+    // 黙って片方を無視すると測定条件を誤認するので警告する。
+    if run.rank_by_objective && matches!(run.rank_key, Some(k) if k != config::RankKey::Objective) {
+        eprintln!(
+            "warning: rank_by_objective = true but rank_key is set explicitly: \
+             the final ranking uses rank_key ({:?}); rank_by_objective still affects \
+             the per-run pool key.",
+            run.resolve_rank_key()
+        );
+    }
+    // ポーズ保持は 3 段（run 内プール → run 間マージ＝精密化 → 最終出力）で、上限はそれぞれ
+    // n_pool_modes / polish_modes / n_output_modes が独立に持つ。前段が後段より狭いと後段の
+    // 指定値には届かないが、動作上の問題はないので警告だけ出して続行する。
+    if run.n_output_modes > run.polish_modes {
+        eprintln!(
+            "warning: n_output_modes ({}) > polish_modes ({}): \
+             output is limited to {} modes (only polished representatives are emitted).",
+            run.n_output_modes, run.polish_modes, run.polish_modes
+        );
+    }
+    let merge_supply = n_runs.saturating_mul(run.n_pool_modes);
+    if run.polish_modes > merge_supply {
+        eprintln!(
+            "warning: polish_modes ({}) > n_runs * n_pool_modes ({} * {} = {}): \
+             the merge stage cannot supply that many representatives.",
+            run.polish_modes, n_runs, run.n_pool_modes, merge_supply
+        );
+    }
     SearchParams {
         center,
         size,
         seed: run.seed,
         // n_runs 未指定時: tpe=1（局所チェーンで restart 代替）、vina/qvina2=8＝exhaustiveness、それ以外=60。
         // config 明示値は resolve_n_runs が優先。
-        n_runs: run.resolve_n_runs(mode),
+        n_runs,
         n_steps: run.n_steps,
         temp_init: run.temp_init,
         temp_final: run.temp_final,
@@ -292,7 +321,8 @@ fn build_search_params(
         polish_iters: run.polish_iters,
         cluster_rmsd: run.cluster_rmsd,
         min_rmsd: run.min_rmsd,
-        n_modes: run.n_modes,
+        n_output_modes: run.n_output_modes,
+        n_pool_modes: run.n_pool_modes,
         polish_modes: run.polish_modes,
         early_stop_patience: run.early_stop_patience,
         uniform_start,
@@ -303,6 +333,7 @@ fn build_search_params(
         torsion_sp2_sp3: run.torsion_sp2_sp3,
         torsion_polish_only: run.torsion_polish_only,
         rank_by_objective: run.rank_by_objective,
+        rank_key: run.resolve_rank_key(),
         kind: search_kind(mode),
         qvina_cos: qvina_cos_override.unwrap_or(run.qvina_cos),
         hunt_cap: run.hunt_cap,
@@ -719,10 +750,10 @@ fn cmd_dock(
     println!(
         "{:<30} : {}",
         "Mode ranking key",
-        if cfg.run.rank_by_objective {
-            "full objective (inter + box + intra + torsion)"
-        } else {
-            "intermolecular (Vina; default)"
+        match cfg.run.resolve_rank_key() {
+            config::RankKey::Inter => "intermolecular (Vina affinity basis; default)",
+            config::RankKey::InterIntra => "inter + intra (AutoDock Vina poses.sort() basis)",
+            config::RankKey::Objective => "full objective (inter + box + intra + torsion)",
         }
     );
     // 1-5 ペアの係数（段 105）。**既定でも必ず出す。**

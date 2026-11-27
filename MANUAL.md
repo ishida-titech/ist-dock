@@ -316,8 +316,9 @@ scoring  = "grid"                # ★ 速度のため grid 推奨（既定は "
 | `hunt_cap` | 10.0 | 探索中の正エネルギー上限（Vina curl）。激突ポーズの暴走を抑え深い極小へ抜けやすくする。`1e9` で無効化。polish は常に無効（authentic）。 |
 | `chain_iters` | 30 | ILS 各ステップの局所最適化反復（浅く保ち基底間をドリフト）。 |
 | `polish_iters` | 20 | 代表ポーズの最終厳密 f64 精密化反復。 |
-| `polish_modes` | 9 | 最終精密化にかける代表モード数。 |
-| `n_modes` | 9 | 出力・保持する最大モード数（Vina 流マルチモデル）。 |
+| `n_pool_modes` | **20** | **run 内のプール**に保持する最大ポーズ数（`cluster_insert` の上限）。AutoDock Vina の `num_saved_mins`（= `n_poses`）に対応する枠。**Vina の CLI 既定は 9** なので 20 は Vina より広い（根拠は実測、下記）。 |
+| `polish_modes` | **20** | **run 間のマージ**で残す代表モード数（= 厳密 f64 で精密化する件数）。AutoDock Vina の run 間マージ上限（`merge_output_containers` の `max_size = mc.num_saved_mins`）に対応。**Vina の CLI 既定も 9**。 |
+| `n_output_modes` | 9 | **最終出力**する最大モード数（Vina 流マルチモデル）。AutoDock Vina の `--num_modes` に対応。旧名 `n_modes` は alias として読めるが、意味は出力数だけに変わった。 |
 | `cluster_rmsd` | 2.0 | **run 間のマージと最終出力**のポーズ RMSD クラスタリング閾値（Å）。 |
 | `min_rmsd` | 1.0 | **run 内のプール**でポーズを区別する RMSD 閾値（Å）。AutoDock Vina の `min_rmsd` に対応し、既定も同じ。Vina は 2 段で別の基準を使うため分けている。 |
 | `early_stop_patience` | 0 | 早期停止（0=無効）。収束ベース停止はハード標的を退行させうるため opt-in。 |
@@ -328,11 +329,50 @@ scoring  = "grid"                # ★ 速度のため grid 推奨（既定は "
 | `torsion_scale` | 0.0 | ねじれポテンシャルの係数（0.0 = 無効 ＝ AutoDock Vina と同じ）。sp2-sp3 単結合などの回転障壁を加える。 |
 | `torsion_sp2_sp3` | true | `torsion_scale > 0` のとき、sp2-sp3 単結合の規則を使うか。 |
 | `torsion_polish_only` | false | ねじれポテンシャルを最終精密化だけに掛けるか（探索中は掛けない）。 |
+| `rank_key` | `inter` | **最終順位**（出力モードの並べ替え）のキー。`inter`=分子間のみ（既定、Vina の `REMARK VINA RESULT` の基準）/ `inter_intra`=分子間＋分子内（**AutoDock Vina の `poses.sort()` と同じ組み合わせ**）/ `objective`=polish の全目的関数。別名 `inter+intra` / `total` も可。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。<br>実測（HOLOGAP tier F 3249 run, tpe）: `inter_intra` は 1 位が 33.4% (1086/3249) の run で入れ替わるが top-1 は 22.4% (727/3249) → 21.5% (699/3249) と **−28 run（p=0.0203）**。悪化は R0 に集中（44.7% 354/792 → 41.5% 329/792, p=0.000346）。既定 `inter` が有利。 |
 | `rank_by_objective` | false | 候補の保持と最終順位を**全目的関数**（分子間＋箱の罰則＋分子内＋ねじれ）で付けるか。**既定 false** は AutoDock Vina と同じで、最終順位は分子間だけで付ける。 |
 | `metal_coord_radius` | 1.2 | 金属が**水素結合の受容原子**（N/O）と対になるときの実効半径（Å）。**1.2 = AutoDock Vina。** 4 つの組（Zn-N, Zn-O, 他の金属-N, 他の金属-O）だけに効き、炭素や硫黄など受容原子でない相手は 1.2 のまま。 |
 | `[run.metal_radii]` | 全組 1.2 | 組ごとに実効半径を指定する表（`zn_n` / `zn_o` / `zn_ndon` / `zn_s` / `zn_f` / `zn_c` / `zn_p` / `other_n` / `other_o` / `other_ndon` / `other_s` / `other_f` / `other_c` / `other_p`）。省略した欄は `metal_coord_radius` の値。受容原子でない相手に届くのはこの表だけ。 |
 | `metal_hbond` | true | 金属が関わるペアに水素結合項を入れるか。**true = AutoDock Vina。** false は切り分け用（反発だけを残す）。 |
 | `metal_hbond_all` | false | 金属が関わるペアで、相手の供与体／受容体の型付けを**見ずに**水素結合項を入れるか。false = AutoDock Vina。true にすると金属と窒素・酸素・硫黄・フッ素の組は型に依らず項を持つ（炭素・リン・重ハロゲンは対象外）。`[run.metal_radii]` の `zn_n = 0.70, zn_ndon = 0.70` と組で使う。 |
+
+#### ポーズ保持の 3 段と、それぞれの上限
+
+ポーズは 3 段で絞られ、各段の上限は**独立した別の変数**が持つ。前段が後段より狭いと後段の指定値には
+届かないが、動作上の問題はないので起動時に警告だけ出して続行する。
+
+| 段 | 何をするか | 上限 | 既定 | RMSD 閾値 | AutoDock Vina の対応 |
+|---|---|---|---|---|---|
+| 1. run 内プール | 各 run が訪れた局所最小を受理/非受理を問わず保持（`cluster_insert`） | `n_pool_modes` | **20** | `min_rmsd` 1.0 | `num_saved_mins` = `n_poses` = **9** |
+| 2. run 間マージ | 全 run のプールを集約し大域ソート＋貪欲クラスタで代表を選び、**全件を厳密 f64 で精密化** | `polish_modes` | **20** | `cluster_rmsd` 2.0 | `merge_output_containers` の `max_size = mc.num_saved_mins` = **9**（閾値は 2 Å 固定） |
+| 3. 最終出力 | 精密化でポーズが寄るので再クラスタし、`rank_key` 昇順で出力 | `n_output_modes` | **9** | `cluster_rmsd` 2.0 | `--num_modes` = 9 |
+
+**既定 20 / 20 / 9 は AutoDock Vina（9 / 9 / 9）より広い保持である**（2026-11-27 に 9/9/9 から変更）。
+変更の根拠は Vina への追従ではなく実測である。Vina の CLI 既定が 9/9/9 であることは
+`main.cpp` の `v.global_search(exhaustiveness, num_modes, min_rmsd, max_evals)`、
+`vina.cpp` の `parallelmc.mc.num_saved_mins = n_poses;`、`parallel_mc.cpp` の
+`merge_output_containers(task_container, out, mc.min_rmsd, mc.num_saved_mins);` から辿れる
+（`monte_carlo.cpp` の `// 20 - max size` は古いコメントで、`monte_carlo.h` の既定
+`num_saved_mins(50)` も `vina.cpp` が上書きするため効かない）。
+探索の評価回数は上限に依らずほぼ不変で、増分は保持処理だけである（`n_pool_modes` を 1000 まで
+上げても 1.23 倍、`evals` は 1.004 倍。HOLOGAP の 1 系で実測）。
+
+HOLOGAP v0.1 tier F（3249 run）での 9/9/9 からの変化:
+
+| 変更 | top-1 | sampling | CPU |
+|---|---|---|---|
+| `n_pool_modes` 9→20 | 不変（不一致 1 対 1, p=1） | 34.3% (1114/3249) → 37.8% (1228/3249)（+114, p=2.8e-33） | +0.6% |
+| `polish_modes` 9→20（tpe, `n_runs`=1） | 不変（不一致 0 件） | 37.8% (1228/3249) → 37.9% (1230/3249)（+2, p=0.79） | +0.3% |
+| `polish_modes` 9→20（drift, `n_runs`=60） | 不変（不一致 1 件） | 42.9% (1394/3249) → 43.6% (1418/3249)（+24, p=0.0027） | +0.4% |
+
+`polish_modes` はマージ段への供給（`n_runs` × `n_pool_modes`）が足りてはじめて効く。
+`n_runs`=1 の tpe では 1 プール分しか集まらず 2.0 Å クラスタで 9 件前後で尽きるため効果は小さい。
+`n_runs`=60 の drift では出力枠 9 を埋める run が 61% (1985/3249) → 98% (3184/3249) に増える。
+
+警告は 2 種類ある。
+
+- `n_output_modes > polish_modes`: 精密化済みが `polish_modes` 件しか無いので出力はそこで止まる。
+- `polish_modes > n_runs × n_pool_modes`: マージ段に供給される代表がその件数に届かない。
 
 #### `tpe` モード（TPE=Tree-structured Parzen Estimator）
 `--search tpe` / `search = "tpe"` で選択。TPEvina-2.0（PSOVina 派生）の TPE を移植したもの。各次元を
