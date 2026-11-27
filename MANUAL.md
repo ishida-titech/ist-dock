@@ -65,21 +65,33 @@ x86-64・厳密 f64・決定論的。有効化した `.cargo/config.toml` は gi
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.0.0 (git <hash>)
+# IST-Dock  v1.0.1 (git dd8f563)
 # score: Vina-compatible scoring of a fixed pose (no search)
-Receptor : receptor.pdbqt  (2526 atoms scored)
-Ligand   : ligand.pdbqt  (22 atoms scored)
+Receptor : receptor.pdbqt  (7895 atoms scored)
+Ligand   : pose1.pdbqt  (11 atoms scored)
 
 TERM              RAW_SUM     WEIGHTED
-Gauss1           73.36092     -2.61011
-Gauss2         1071.20048     -5.52311
-Repulsion         4.72780      3.97251
-Hydrophobic      16.81092     -0.58954
-HBond             4.58334     -2.69243
+Gauss1           60.05386     -2.13666
+Gauss2          821.21634     -4.23419
+Repulsion         3.23156      2.71530
+Hydrophobic       0.00000     -0.00000
+HBond             5.99654     -3.52260
 
-Intermolecular energy (ligand-receptor) : -7.44268 kcal/mol
-Ligand torsional DOF (TORSDOF)          : 10
-Estimated Free Energy of Binding        : -4.78515 kcal/mol
+Intermolecular energy (ligand-receptor) : -7.17815 kcal/mol
+Intramolecular energy (ligand internal) : 0.13533 kcal/mol
+Intra pairs (>=1-5 / 1-4)               : 9 / 7
+Intra 1-4 scale                         : 0.000
+Intra 1-5 scale                         : 1.000
+Intra 1-4 repulsion-only scale          : 0.000
+Metal coord radii (A)                   : Zn-N 1.200  Zn-O 1.200  M-N 1.200  M-O 1.200  (Vina default)
+Metal atoms                             : 0 in receptor, 0 in ligand (0 of them Zn)
+Torsion potential energy                : 0.00000 kcal/mol
+Torsion potential scale                 : 0.000
+Torsions active / total / null          : 0 / 1 / 0
+Ligand rotatable bonds (n_torsions)     : 1
+Ligand TORSDOF record                   : 1
+Vina effective num_tors (affinity divisor): 1
+Estimated Free Energy of Binding        : -6.78169 kcal/mol
 ```
 
 - 先頭2行はヘッダ（全コマンド共通）: `# IST-Dock vX.Y.Z (git <hash>)`（版＋ビルド時 git ハッシュ。`-dirty`=未コミット変更あり）＋コマンド概要。
@@ -108,36 +120,55 @@ Estimated Free Energy of Binding        : -4.78515 kcal/mol
 
 出力（stdout）例:
 
-出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順（`--native` を付けた例）:
+出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.0.0 (git <hash>)
+# IST-Dock  v1.0.1 (git dd8f563)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
-Receptor : receptor.pdbqt  (2526 atoms scored)
-Ligand   : ligand.pdbqt  (22 atoms scored)
+Receptor : receptor.pdbqt  (7895 atoms scored)
+Ligand   : ligand.pdbqt  (11 atoms scored)
 
 Search mode                    : TPE
 Scoring backend                : Grid
-Search box center (x,y,z)      : 65.607, 31.083, 117.843
-Search box size (x,y,z)        : 15.750, 15.000, 18.750
-Receptor atoms in box          : 777
-Ligand torsional DOF (TORSDOF) : 10
+Search box center (x,y,z)      : 47.851, 51.621, 8.550
+Search box size (x,y,z)        : 14.650, 14.650, 14.650
+Receptor atoms in box          : 970
+Ligand torsional DOF (TORSDOF) : 1
+Torsions in search space       : 1 searched, 0 skipped (move no scored atom)
 Runs                           : 1
-Steps per run                  : 2436 (auto)
+Steps per run                  : 1375 (auto)
 Seed                           : 42
+Intra 1-4 scale                : 0.000 (9 pairs, 7 1-4 pairs)
+Mode ranking key               : intermolecular (Vina affinity basis; default)
+Intra 1-5 scale                : 1.000  (8 pairs)
+Intra 1-4 repulsion scale      : 0.000
+Metal coord radii              : Zn-N 1.200  Zn-O 1.200  M-N 1.200  M-O 1.200 A  (AutoDock Vina default)
+Metal atoms in receptor        : 0 Zn, 0 other metal
+Torsion potential scale        : 0.000 (0 of 1 torsions active, 0 move no heavy atom; sp2-sp3 on, search + polish)
 
-Affinity (Vina, kcal/mol)      : -6.6530
-Intermolecular energy          : -10.3478 kcal/mol
-Intramolecular energy          : 1.9354 kcal/mol
-Total (objective)              : -8.4125 kcal/mol
-Energy evals                   : 574594 (574594 /run)
-Modes (RMSD-clustered)         : 7
-  mode  1  affinity= -6.6530  inter=-10.3478  rmsd_to_native= 1.543 Å
-  mode  2  affinity= -6.3597  inter= -9.8917  rmsd_to_native= 3.501 Å
-  ...
+Affinity (Vina, kcal/mol)      : -6.7854
+Intermolecular energy          : -7.1821 kcal/mol
+Intramolecular energy          : 0.1359 kcal/mol
+Total (objective)              : -7.0462 kcal/mol
+Energy evals                   : 202024 (202024 /run)
+Modes (RMSD-clustered)         : 4
+  mode  1  affinity= -6.7854  inter= -7.1821
+  mode  2  affinity= -6.1712  inter= -6.5319
+  mode  3  affinity= -5.4110  inter= -5.7273
+  mode  4  affinity= -4.9219  inter= -5.2097
 
-Output poses                   : ligand_ist_out.pdbqt
+Output poses                   : out.pdbqt
 ```
+
+`--native NATIVE.pdbqt` を付けると各モード行の末尾に参照ポーズからの RMSD が付く:
+
+```
+  mode  1  affinity= -6.7854  inter= -7.1821  rmsd_to_native= 1.543 Å
+```
+
+`Mode ranking key` の行は `rank_key`（§3）の実効値を表示する。`Modes (RMSD-clustered)` は
+最終出力の件数で、上限は `n_output_modes`（既定 9）。ここが 9 を下回るのは、精密化後の
+再クラスタ（`cluster_rmsd` 2.0 Å）でポーズが畳まれるためである。
 
 - **パラメータ→結果の順**: `Search mode`〜`Seed` は実行前に確定するパラメータ、空行以降が結果。
 - **`Receptor atoms in box`** はドッキング時に探索ボックス近傍へプルーニングした受容体原子数（`score` の全採点原子数とは異なる。`Receptor` 行の括弧内は全採点原子数）。
@@ -314,7 +345,7 @@ scoring  = "grid"                # ★ 速度のため grid 推奨（既定は "
 | `search` | `"tpe"` | 探索モード。**`"tpe"`=既定**（共有 TPE の低予算プリセット, n_runs=1+局所チェーン＋スキップ＋剛直軽量化, dock/screen 共通。下記）/ `"drift"`=ドリフト鎖 ILS（旧称 standard・決定論・高速）/ `"drift_qvina2"`=ドリフト鎖＋局所探索スキップ（ist 独自, n_runs=60）/ `"qvina2"`=**本来の QuickVina2 相当**（Vina 忠実 MC＋局所探索スキップ, exhaustiveness=8）/ `"vina"`=Vina 忠実 MC（毎ステップ収束 BFGS）。`--search` で上書き可。 |
 | `qvina_cos` | 0.90 | `drift_qvina2`/`qvina2` の勾配方向一致閾値（cos）。低いほどスキップ多＝速度↑精度↓。`--qvina-cos` で上書き可。 |
 | `hunt_cap` | 10.0 | 探索中の正エネルギー上限（Vina curl）。激突ポーズの暴走を抑え深い極小へ抜けやすくする。`1e9` で無効化。polish は常に無効（authentic）。 |
-| `chain_iters` | 30 | ILS 各ステップの局所最適化反復（浅く保ち基底間をドリフト）。 |
+| `chain_iters` | **35** | ILS 各ステップの局所最適化反復（浅く保ち基底間をドリフト）。直線探索の warm-start と併せて 35（Astex でエネルギー・RMSD 中立のまま高速化）。 |
 | `polish_iters` | 20 | 代表ポーズの最終厳密 f64 精密化反復。 |
 | `n_pool_modes` | **20** | **run 内のプール**に保持する最大ポーズ数（`cluster_insert` の上限）。AutoDock Vina の `num_saved_mins`（= `n_poses`）に対応する枠。**Vina の CLI 既定は 9** なので 20 は Vina より広い（根拠は実測、下記）。 |
 | `polish_modes` | **20** | **run 間のマージ**で残す代表モード数（= 厳密 f64 で精密化する件数）。AutoDock Vina の run 間マージ上限（`merge_output_containers` の `max_size = mc.num_saved_mins`）に対応。**Vina の CLI 既定も 9**。 |
