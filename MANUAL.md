@@ -65,7 +65,7 @@ x86-64・厳密 f64・決定論的。有効化した `.cargo/config.toml` は gi
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.0.1 (git dd8f563)
+# IST-Dock  v1.0.1 (git 6967b17)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -123,7 +123,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.0.1 (git dd8f563)
+# IST-Dock  v1.0.1 (git 6967b17)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : ligand.pdbqt  (11 atoms scored)
@@ -139,6 +139,7 @@ Runs                           : 1
 Steps per run                  : 1375 (auto)
 Seed                           : 42
 Intra 1-4 scale                : 0.000 (9 pairs, 7 1-4 pairs)
+Mode defaults applied          : n_runs = 1, n_pool_modes = 40
 Mode ranking key               : intermolecular (Vina affinity basis; default)
 Intra 1-5 scale                : 1.000  (8 pairs)
 Intra 1-4 repulsion scale      : 0.000
@@ -150,12 +151,16 @@ Affinity (Vina, kcal/mol)      : -6.7854
 Intermolecular energy          : -7.1821 kcal/mol
 Intramolecular energy          : 0.1359 kcal/mol
 Total (objective)              : -7.0462 kcal/mol
-Energy evals                   : 202024 (202024 /run)
-Modes (RMSD-clustered)         : 4
+Energy evals                   : 202337 (202337 /run)
+Modes (RMSD-clustered)         : 8
   mode  1  affinity= -6.7854  inter= -7.1821
   mode  2  affinity= -6.1712  inter= -6.5319
   mode  3  affinity= -5.4110  inter= -5.7273
   mode  4  affinity= -4.9219  inter= -5.2097
+  mode  5  affinity= -4.7099  inter= -4.9852
+  mode  6  affinity= -4.2588  inter= -4.5078
+  mode  7  affinity= -4.2326  inter= -4.4800
+  mode  8  affinity= -4.0677  inter= -4.3055
 
 Output poses                   : out.pdbqt
 ```
@@ -166,9 +171,17 @@ Output poses                   : out.pdbqt
   mode  1  affinity= -6.7854  inter= -7.1821  rmsd_to_native= 1.543 Å
 ```
 
+`Mode defaults applied` の行は、`[run]` で明示されていないキーに入った**モード別の既定**
+（§3「モード別の既定値」）を示す。何が暗黙に決まったかが残るので、測定条件を誤認しない。
+明示したキーはこの行に出ない（明示値が常に優先される）。モード別既定が 1 つも入らない
+設定では、この行自体が出ない。
+
 `Mode ranking key` の行は `rank_key`（§3）の実効値を表示する。`Modes (RMSD-clustered)` は
 最終出力の件数で、上限は `n_output_modes`（既定 9）。ここが 9 を下回るのは、精密化後の
-再クラスタ（`cluster_rmsd` 2.0 Å）でポーズが畳まれるためである。
+再クラスタ（`cluster_rmsd` 2.0 Å）でポーズが畳まれるためである。上の例が 8 件なのは
+`tpe` のモード別既定 `n_pool_modes = 40` で保持が広がった結果で、同じ系・同じ seed を
+`n_pool_modes = 9` で走らせると **2 件**になる（`Affinity` は −6.7854 で変わらない。
+保持の広さは最良ポーズを動かさず、モードの数だけを変える）。
 
 - **パラメータ→結果の順**: `Search mode`〜`Seed` は実行前に確定するパラメータ、空行以降が結果。
 - **`Receptor atoms in box`** はドッキング時に探索ボックス近傍へプルーニングした受容体原子数（`score` の全採点原子数とは異なる。`Receptor` 行の括弧内は全採点原子数）。
