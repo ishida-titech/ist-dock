@@ -24,19 +24,9 @@ IST-Dock uses only geometry and physicochemical calculation (an AutoDock Vina–
 | `vina` | 74.9% (191/255) | 93.3% (238/255) | 1.688 CPU h | 1/1.4 |
 | AutoDock Vina 1.2.7, `exhaustiveness=8` | 76.5% (195/255) | 93.7% (239/255) | 2.389 CPU h | 1 |
 
-The default `tpe` preset is **within 5 runs of AutoDock Vina on top-1** (74.5% vs 76.5%,
-McNemar p=0.40 — no significant difference) at **1/15.3 the CPU cost**. Median top-1 RMSD
-is lower for IST-Dock (0.730 Å) than for Vina (0.825 Å).
-
-Measurement conditions: `v1.0.1` (`6967b17`), one thread per run (`RAYON_NUM_THREADS=1`),
-30 runs in parallel, CPU time from `getrusage(RUSAGE_CHILDREN)`. RMSD is **symmetry-aware**
-in-place heavy-atom RMSD (minimised over graph automorphisms); 66 of the 85 ligands have a
-non-trivial automorphism group, and index-order RMSD understates success by ~3 points.
-`sampling` = best RMSD among the retained output poses, so it depends on how many poses an
-engine emits (see `MANUAL.md` §3, "pose retention").
-
-Earlier revisions of this README quoted ≈69% / ≈71% from a different (10-seed) measurement
-whose RMSD convention is not recorded; the table above supersedes it.
+`tpe` matches AutoDock Vina on top-1 within 5 runs (McNemar p=0.40) at 1/15.3 the CPU
+cost. RMSD is symmetry-aware in-place heavy-atom RMSD; `sampling` is the best RMSD among
+the retained poses. One thread per run, `v1.0.1`. Details in `MANUAL.md` §3.
 
 ---
 
@@ -96,11 +86,8 @@ search  = "tpe"                # default search mode
 scoring = "grid"               # "grid" (precomputed, recommended) or "direct"
 ```
 
-Everything else has a default, including the pose-retention caps
-(`n_pool_modes` / `polish_modes` / `n_output_modes`) and the clustering radii
-(`min_rmsd` 1.0 Å within a run, `cluster_rmsd` 2.0 Å at the merge and at the output).
-`min_rmsd`, `n_output_modes` (9) and `intra_14_scale` (0.0) match AutoDock Vina's CLI
-defaults; the pool caps are deliberately wider than Vina's 9. See `MANUAL.md` §3.
+Everything else has a default, including the pose-retention caps and clustering radii
+(`MANUAL.md` §3).
 
 Annotated example configs live in `configs/dock.example.toml` and `configs/screen.example.toml`.
 
@@ -117,9 +104,8 @@ Annotated example configs live in `configs/dock.example.toml` and `configs/scree
 
 ### Search modes (`--search`, or the config `search` field)
 
-Each mode carries its own defaults for `n_runs` (independent search runs) and
-`n_pool_modes` (poses kept in each run's pool). Any value you set in `[run]` always wins;
-the values a mode supplied are printed as `Mode defaults applied` at startup.
+Each mode has its own defaults for `n_runs` (independent search runs) and `n_pool_modes`
+(poses kept per run). Values set in `[run]` always win.
 
 | Mode | `n_runs` | `n_pool_modes` | Description |
 |---|---|---|---|
@@ -129,12 +115,8 @@ the values a mode supplied are printed as `Mode defaults applied` at startup.
 | `qvina2` | **8** | 20 | Faithful QuickVina2 (Vina MC + skip, `exhaustiveness=8`). |
 | `vina` | **8** | 20 | Faithful AutoDock Vina Monte-Carlo. |
 
-`tpe` needs the wider pool because it runs a single search, so its pool is the only source
-feeding the cross-run merge; `drift` and `vina` get 60x and 8x that supply. Widening the
-pool raises `sampling` and leaves `top-1` untouched (measured across all three modes).
-Full retention reference — three independent caps (`n_pool_modes` / `polish_modes` /
-`n_output_modes`), their AutoDock Vina counterparts, and the measurements behind each
-default — is in `MANUAL.md` §3.
+`tpe` needs the wider pool because a single run feeds the cross-run merge on its own.
+See `MANUAL.md` §3 for the three retention caps and the measurements behind each default.
 
 Inputs and outputs are AutoDock PDBQT; prepare receptors/ligands with the usual tools (e.g. Meeko / AutoDockTools). Parallelism is controlled by `RAYON_NUM_THREADS`.
 
