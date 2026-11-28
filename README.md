@@ -118,6 +118,13 @@ Each mode has its own defaults for `n_runs` (independent search runs) and `n_poo
 `tpe` needs the wider pool because a single run feeds the cross-run merge on its own.
 See `MANUAL.md` §3 for the three retention caps and the measurements behind each default.
 
+### Final-pose selection (`--ranking`)
+
+`--ranking vina` *(default)* keeps the search-time ranking and uses the final polish only to
+refine coordinates — AutoDock Vina's convention. `--ranking polish` re-ranks by the exact
+energy after polishing, which follows the scoring function's global minimum faithfully and
+therefore also picks up deep false minima. `MANUAL.md` §3 has the measurement.
+
 Inputs and outputs are AutoDock PDBQT; prepare receptors/ligands with the usual tools (e.g. Meeko / AutoDockTools). Parallelism is controlled by `RAYON_NUM_THREADS`.
 
 ---

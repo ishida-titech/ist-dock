@@ -8,7 +8,7 @@ use std::cell::RefCell;
 
 use ist_core::geometry::{rmsd, Vec3};
 use ist_core::scoring::ScoredAtom;
-use ist_io::config::RankKey;
+use ist_io::config::{RankKey, Ranking};
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
@@ -123,6 +123,9 @@ pub struct SearchParams {
     /// エネルギーの良い側だけを残す。AutoDock Vina の `min_rmsd` に対応し、既定も同じ 1.0。
     /// `cluster_rmsd`（run 間のマージ）と分けているのは、Vina が 2 段で別の基準を使うためである。
     pub min_rmsd: f64,
+    /// **最終候補の選び方**。既定 `Vina` は探索時のキーを保ち、polish は座標の精密化だけに
+    /// 使う（AutoDock Vina と同じ規約）。`Polish` は polish 後の厳密値で付け直す。
+    pub ranking: Ranking,
     /// **最終順位**（出力モードの並べ替え）に使うエネルギー。既定は `Inter`（分子間のみ）。
     /// `InterIntra` は AutoDock Vina の `poses.sort()` と同じ組み合わせ。
     /// run 内プールの保持キーは変えない（そちらは `LigandModel::rank_by_objective`）。
@@ -196,6 +199,7 @@ impl Default for SearchParams {
             cluster_rmsd: 2.0,
             // AutoDock Vina の min_rmsd と同じ既定。run 内のプールは run 間のマージより細かく刻む。
             min_rmsd: 1.0,
+            ranking: Ranking::Vina,
             rank_key: RankKey::Inter,
             // AutoDock Vina の --num_modes と同じ既定。
             n_output_modes: 9,
@@ -452,20 +456,31 @@ pub fn dock_constrained(
     };
     let polished: Vec<(Conformation, f64)> = reps
         .into_iter()
-        .map(|(conf, _)| {
+        .map(|(conf, pre_key)| {
             let r = minimize_free(conf, &exact_value_grad, params.polish_iters, &free_dofs);
-            // 順位キー（`params.rank_key`）。既定 Inter は精密化後ポーズの exact intermolecular
-            // （cmd_dock 報告 affinity と同一定義, 少数で安価）。InterIntra は AutoDock Vina の
-            // `poses.sort()` と同じ分子間＋分子内。Objective は精密化の目的関数値
-            // （分子間＋箱の罰則＋水＋分子内＋ねじれ）。
-            let key = match params.rank_key {
-                RankKey::Objective => r.energy,
-                RankKey::Inter => scorer.intermolecular(&lig.scored_atoms(&r.conf)),
-                RankKey::InterIntra => {
-                    let atoms = lig.scored_atoms(&r.conf);
-                    // polish と同じ厳密面に揃える（cap 無し = authentic）。
-                    scorer.intermolecular(&atoms) + lig.intramolecular(&atoms, f64::INFINITY)
-                }
+            // 最終候補の選び方（`params.ranking`）。
+            //
+            // Vina（既定）: 探索時のキー（`pre_key` = プールが持つ inter）をそのまま通し、
+            //   polish は**座標の精密化だけ**に使う。AutoDock Vina と同じ規約で、
+            //   `poses.sort()` を再スコアの前の `e` で行い再ソートしないのに対応する。
+            //   Astex で ist-dock だけが厳密 argmax に張り付き、Vina/GWOvina が同じポーズを
+            //   生成しても 2〜6 位に置いていた（厳密 argmax ≠ 自前 1 位: ist 1.2% (1/84) /
+            //   vina 10.6% (9/85) / gwovina 17.6% (15/85)）ため、既定をこちらにした。
+            //
+            // Polish: polish 後の厳密値で付け直す（2026-11-28 より前の挙動）。設計意図は
+            //   「intra 歪みの大きい near-native を低歪み decoy に負けて捨てない」ことだが、
+            //   深い誤極小も忠実に選んでしまう。`rank_key` はこちらでのみ効く。
+            let key = match params.ranking {
+                Ranking::Vina => pre_key,
+                Ranking::Polish => match params.rank_key {
+                    RankKey::Objective => r.energy,
+                    RankKey::Inter => scorer.intermolecular(&lig.scored_atoms(&r.conf)),
+                    RankKey::InterIntra => {
+                        let atoms = lig.scored_atoms(&r.conf);
+                        // polish と同じ厳密面に揃える（cap 無し = authentic）。
+                        scorer.intermolecular(&atoms) + lig.intramolecular(&atoms, f64::INFINITY)
+                    }
+                },
             };
             (r.conf, key)
         })
@@ -1399,6 +1414,15 @@ TORSDOF 0
         let p = SearchParams::default();
         assert_eq!(p.min_rmsd, 1.0);
         assert_eq!(p.cluster_rmsd, 2.0);
+    }
+
+    /// 最終候補の選び方の既定は Vina 互換（探索時キーを保つ）。
+    /// `rank_key` は `Polish` のときだけ効く。
+    #[test]
+    fn ranking_defaults_to_vina_in_search_params() {
+        let p = SearchParams::default();
+        assert_eq!(p.ranking, Ranking::Vina);
+        assert_eq!(p.rank_key, RankKey::Inter);
     }
 
     /// ポーズ保持 3 段の上限は `SearchParams` でも別フィールドで、既定はすべて 9。

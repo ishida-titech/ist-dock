@@ -85,6 +85,11 @@ enum Command {
         /// Search algorithm: tpe (default) | drift | drift_qvina2 | qvina2 | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
+        /// How the final pose is chosen: vina (default) keeps the search-time ranking and uses the
+        /// final polish only to refine coordinates (AutoDock Vina's convention); polish re-ranks by
+        /// the exact energy after polishing. Overrides the config `ranking`.
+        #[arg(long, value_parser = parse_ranking)]
+        ranking: Option<config::Ranking>,
         /// RNG seed override for reproducible runs (default: config seed). Vary it to sweep seeds when benchmarking.
         #[arg(long)]
         seed: Option<u64>,
@@ -165,11 +170,12 @@ fn main() -> Result<()> {
             local_only,
             qvina_cos,
             search,
+            ranking,
             seed,
             trace,
         } => cmd_dock(
             &receptor, &ligand, native.as_deref(), &config, out.as_deref(), local_only, qvina_cos,
-            search, seed, trace,
+            search, ranking, seed, trace,
         ),
         Command::Screen {
             receptor,
@@ -270,6 +276,21 @@ const TPE_SKIP_TORSDOF: usize = 7;
 const TPE_RIGID_STEP_SCALE: f64 = 0.7;
 const TPE_RIGID_STEP_PER_TORS: f64 = 0.05;
 
+/// `--ranking` の値を解釈する。config の `ranking` と同じ別名を受ける。
+fn parse_ranking(s: &str) -> Result<config::Ranking, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "vina" | "search" | "search_time" | "search-time" | "pre_polish" | "pre-polish" => {
+            Ok(config::Ranking::Vina)
+        }
+        "polish" | "post_polish" | "post-polish" | "exact" | "rank_after_polish" => {
+            Ok(config::Ranking::Polish)
+        }
+        other => Err(format!(
+            "unknown ranking '{other}' (expected 'vina' or 'polish')"
+        )),
+    }
+}
+
 fn build_search_params(
     run: &config::RunOpts,
     center: Vec3,
@@ -277,6 +298,7 @@ fn build_search_params(
     mode: config::SearchMode,
     qvina_cos_override: Option<f64>,
     uniform_start: bool,
+    ranking_override: Option<config::Ranking>,
 ) -> SearchParams {
     let n_runs = run.resolve_n_runs(mode);
     // 旧設定 rank_by_objective と新設定 rank_key が食い違う場合、rank_key を優先する。
@@ -334,6 +356,7 @@ fn build_search_params(
         torsion_polish_only: run.torsion_polish_only,
         rank_by_objective: run.rank_by_objective,
         rank_key: run.resolve_rank_key(),
+        ranking: ranking_override.unwrap_or(run.ranking),
         kind: search_kind(mode),
         qvina_cos: qvina_cos_override.unwrap_or(run.qvina_cos),
         hunt_cap: run.hunt_cap,
@@ -512,7 +535,7 @@ fn cmd_screen(
     let params = ScreenParams {
         center,
         size,
-        search: build_search_params(&cfg.run, center, size, mode, None, use_grid),
+        search: build_search_params(&cfg.run, center, size, mode, None, use_grid, None),
         prune_threshold: cfg.screen.prune_threshold,
         local_iters: cfg.screen.local_iters,
         use_grid,
@@ -617,6 +640,7 @@ fn cmd_dock(
     local_only: bool,
     qvina_cos: Option<f64>,
     search: Option<config::SearchMode>,
+    ranking: Option<config::Ranking>,
     seed: Option<u64>,
     trace: Option<PathBuf>,
 ) -> Result<()> {
@@ -688,7 +712,8 @@ fn cmd_dock(
         Scorer::new(&rec_scored, center, size)
     };
 
-    let mut params = build_search_params(&cfg.run, center, size, mode, qvina_cos, use_grid);
+    let mut params =
+        build_search_params(&cfg.run, center, size, mode, qvina_cos, use_grid, ranking);
     warn_vina_exhaustiveness(params.kind, params.n_runs);
     // 診断トレース（--trace）: 全探索モード対応。--local-only は別経路（大域探索なし）のため無効。
     if let Some(path) = trace {
@@ -757,6 +782,15 @@ fn cmd_dock(
             cfg.mode_defaults_applied.join(", ")
         );
     }
+    // 最終候補の選び方。**既定でも必ず出す。** ログだけで判別できるようにする。
+    println!(
+        "{:<30} : {}",
+        "Ranking",
+        match params.ranking {
+            config::Ranking::Vina => "vina (search-time key; polish refines coords only; default)",
+            config::Ranking::Polish => "polish (re-ranked by exact energy after polish)",
+        }
+    );
     // 順位キー。**既定でも必ず出す。**
     println!(
         "{:<30} : {}",

@@ -89,6 +89,33 @@ pub struct BoxConfig {
     pub size: [f64; 3],
 }
 
+/// **最終候補の選び方**（どの時点のエネルギーで順位を決めるか）。
+///
+/// polish（代表ポーズの厳密 f64 精密化）は座標を動かすので、順位を polish の**後**に
+/// 付け直すか、polish の**前**（探索時）のキーを保つかで選ばれるポーズが変わる。
+///
+/// - `Vina`（**既定**）: 探索時のキーを保ち、polish は座標の精密化だけに使う。
+///   AutoDock Vina はこの規約である（`poses.sort()` は再スコアの**前**の `e` で行い、
+///   その後に `poses[i].e` を入れ替えても再ソートしない）。
+/// - `Polish`: polish 後の厳密エネルギーで順位を付け直す。Vina スコア関数の大域極小に
+///   忠実になるが、**深い誤極小も忠実に選ぶ**。
+///
+/// Astex 85 複合体での実測（`vina --score_only` で全モードを再採点し、厳密 argmax が
+/// 自前の 1 位と食い違う割合）: ist-dock（`Polish` 相当）1.2% (1/84)、AutoDock Vina
+/// 10.6% (9/85)、GWOvina 17.6% (15/85)。ist-dock だけが厳密 argmax に張り付いており、
+/// 争点となった複合体では Vina/GWOvina も同一ポーズを生成しながら 2〜6 位に置いていた。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Ranking {
+    /// **既定**。探索時のキーで順位を決め、polish は座標の精密化だけに使う（Vina 互換）。
+    #[default]
+    #[serde(alias = "search", alias = "search_time", alias = "pre_polish")]
+    Vina,
+    /// polish 後の厳密エネルギーで順位を付け直す（2026-11-28 より前の挙動）。
+    #[serde(alias = "post_polish", alias = "exact", alias = "rank_after_polish")]
+    Polish,
+}
+
 /// **最終順位**（出力モードの並べ替え）に使うエネルギー。`search.rs` の polish 後の
 /// 順位キーだけを切り替える。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。
 ///
@@ -287,6 +314,12 @@ pub struct RunOpts {
     /// 段 101 で既存出力の並べ替えにより +15 / +9 の兆候が出たので、エンジンで確かめるための設定。
     #[serde(default)]
     pub rank_by_objective: bool,
+    /// **最終候補の選び方**（`vina` 既定 = 探索時キーを保つ / `polish` = polish 後に付け直す）。
+    /// [`Ranking`] を参照。`rank_key` は「どのエネルギー項を使うか」、こちらは
+    /// 「どの時点の値を使うか」を決める。`vina` では polish 前のキー（探索時 `inter`）が
+    /// 使われるので `rank_key` は効かない。
+    #[serde(default)]
+    pub ranking: Ranking,
     /// **最終順位**のキー（`inter` 既定 / `inter_intra` / `objective`）。未指定なら
     /// `rank_by_objective` が true のとき `objective`、そうでなければ `inter`。
     /// 解決は [`RunOpts::resolve_rank_key`]。run 内プールの保持キーには影響しない。
@@ -432,6 +465,7 @@ impl Default for RunOpts {
             torsion_sp2_sp3: true,
             torsion_polish_only: false,
             rank_by_objective: false,
+            ranking: Ranking::default(),
             rank_key: None,
             temp_init: default_temp_init(),
             temp_final: default_temp_final(),
@@ -771,6 +805,29 @@ mod tests {
         assert_eq!(cfg.run.n_pool_modes, 20);
         assert_eq!(cfg.run.polish_modes, 20);
         assert_eq!(cfg.run.n_output_modes, 20);
+    }
+
+    /// 最終候補の選び方は `ranking`。既定は `vina`（探索時キーを保つ）。
+    #[test]
+    fn ranking_defaults_to_vina() {
+        let cfg: RunConfig =
+            toml::from_str("[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n").unwrap();
+        assert_eq!(cfg.run.ranking, Ranking::Vina, "既定は Vina 互換");
+        assert_eq!(RunOpts::default().ranking, Ranking::Vina);
+    }
+
+    /// `ranking` の別名表記も受け付ける。
+    #[test]
+    fn ranking_accepts_aliases() {
+        let base = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nranking = ";
+        for t in ["vina", "search", "search_time", "pre_polish"] {
+            let cfg: RunConfig = toml::from_str(&format!("{base}\"{t}\"\n")).unwrap();
+            assert_eq!(cfg.run.ranking, Ranking::Vina, "{t}");
+        }
+        for t in ["polish", "post_polish", "exact", "rank_after_polish"] {
+            let cfg: RunConfig = toml::from_str(&format!("{base}\"{t}\"\n")).unwrap();
+            assert_eq!(cfg.run.ranking, Ranking::Polish, "{t}");
+        }
     }
 
     /// モード別既定は `[run]` の未指定キーにだけ入り、明示値は常に優先される。

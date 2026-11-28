@@ -373,6 +373,7 @@ scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32
 | `torsion_scale` | 0.0 | ねじれポテンシャルの係数（0.0 = 無効 ＝ AutoDock Vina と同じ）。sp2-sp3 単結合などの回転障壁を加える。 |
 | `torsion_sp2_sp3` | true | `torsion_scale > 0` のとき、sp2-sp3 単結合の規則を使うか。 |
 | `torsion_polish_only` | false | ねじれポテンシャルを最終精密化だけに掛けるか（探索中は掛けない）。 |
+| `ranking` | `vina` | **最終候補の選び方**（どの時点のエネルギーで順位を決めるか）。`vina`=探索時キーを保ち polish は座標の精密化だけに使う（**AutoDock Vina の規約**）/ `polish`=polish 後の厳密値で付け直す（2026-11-28 より前の挙動）。別名 `search` / `pre_polish` / `post_polish` / `exact` も可。CLI `--ranking` が優先。`rank_key` は `polish` のときだけ効く。 |
 | `rank_key` | `inter` | **最終順位**（出力モードの並べ替え）のキー。`inter`=分子間のみ（既定、Vina の `REMARK VINA RESULT` の基準）/ `inter_intra`=分子間＋分子内（**AutoDock Vina の `poses.sort()` と同じ**）/ `objective`=polish の全目的関数。別名 `inter+intra` / `total` も可。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。`inter_intra` は 1 位が 1/3 の run で入れ替わるが top-1 は落ちる（HOLOGAP tier F −28 run p=0.0203、Astex でも劣る）ので既定は `inter`。 |
 | `rank_by_objective` | false | 候補の保持と最終順位を**全目的関数**（分子間＋箱の罰則＋分子内＋ねじれ）で付けるか。**既定 false** は AutoDock Vina と同じで、最終順位は分子間だけで付ける。 |
 | `metal_coord_radius` | 1.2 | 金属が**水素結合の受容原子**（N/O）と対になるときの実効半径（Å）。**1.2 = AutoDock Vina。** 4 つの組（Zn-N, Zn-O, 他の金属-N, 他の金属-O）だけに効き、炭素や硫黄など受容原子でない相手は 1.2 のまま。 |
@@ -445,6 +446,37 @@ Vina（CLI 既定 9）より広い。`rank_key` は Vina（`inter + intra`）と
 
 - `n_output_modes > polish_modes`: 精密化済みが `polish_modes` 件しか無いので出力はそこで止まる。
 - `polish_modes > n_runs × n_pool_modes`: マージ段に供給される代表がその件数に届かない。
+
+#### 最終候補の選び方（`ranking`）
+
+polish（代表ポーズの厳密 f64 精密化）は座標を動かすので、順位を polish の**後**に
+付け直すか、polish の**前**（探索時）のキーを保つかで選ばれるポーズが変わる。
+
+| 値 | 順位を決める値 | polish の役割 | AutoDock Vina |
+|---|---|---|---|
+| **`vina`（既定）** | 探索時のキー（プールの `inter`） | 座標の精密化だけ | **同じ規約** |
+| `polish` | polish 後の厳密エネルギー（`rank_key` に従う） | 座標の精密化＋順位の決定 | — |
+
+AutoDock Vina は `poses.sort()` を**再スコアの前**の `e` で行い、その後 `poses[i].e` を
+入れ替えても**再ソートしない**。`vina` はこれに対応する。
+
+**既定を `vina` にしたのは実測が根拠である。** Astex 85 複合体を `vina --score_only` で
+全モード再採点し、「厳密 argmax が自前の 1 位と食い違う割合」を測ると:
+
+| ツール | 厳密 argmax ≠ 自前 1 位 |
+|---|---|
+| ist-dock（`polish` 相当） | **1.2% (1/84)** |
+| AutoDock Vina | 10.6% (9/85) |
+| GWOvina | 17.6% (15/85) |
+
+**ist-dock だけが厳密 argmax に張り付いていた。** 争点となった複合体では Vina も GWOvina も
+同一ポーズを生成していながら（ポーズ間 RMSD 0.10〜0.19 Å）、より深い厳密値を自分のコピーに
+与えつつ 2〜6 位に置いていた。つまり Vina スコア関数の大域極小に忠実に従うほど、**深い誤極小も
+忠実に選んでしまう**。選択は探索の後なので `tpe`/`grid` でも `tpe`/`direct` でも同じ失敗が出る
+（7/50 対 8/50、p=1.00）。
+
+`polish` の設計意図は「intra 歪みの大きい near-native を低歪み decoy に負けて捨てない」こと
+だった。切り分け用に残している。
 
 #### `tpe` モード（TPE=Tree-structured Parzen Estimator）
 `--search tpe` / `search = "tpe"` で選択。TPEvina-2.0（PSOVina 派生）の TPE を移植したもの。各次元を
