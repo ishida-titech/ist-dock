@@ -373,7 +373,7 @@ scoring  = "grid"                # ★ 速度のため grid 推奨（既定は "
 | `torsion_scale` | 0.0 | ねじれポテンシャルの係数（0.0 = 無効 ＝ AutoDock Vina と同じ）。sp2-sp3 単結合などの回転障壁を加える。 |
 | `torsion_sp2_sp3` | true | `torsion_scale > 0` のとき、sp2-sp3 単結合の規則を使うか。 |
 | `torsion_polish_only` | false | ねじれポテンシャルを最終精密化だけに掛けるか（探索中は掛けない）。 |
-| `rank_key` | `inter` | **最終順位**（出力モードの並べ替え）のキー。`inter`=分子間のみ（既定、Vina の `REMARK VINA RESULT` の基準）/ `inter_intra`=分子間＋分子内（**AutoDock Vina の `poses.sort()` と同じ組み合わせ**）/ `objective`=polish の全目的関数。別名 `inter+intra` / `total` も可。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。<br>実測（HOLOGAP tier F 3249 run, tpe）: `inter_intra` は 1 位が 33.4% (1086/3249) の run で入れ替わるが top-1 は 22.4% (727/3249) → 21.5% (699/3249) と **−28 run（p=0.0203）**。悪化は R0 に集中（44.7% 354/792 → 41.5% 329/792, p=0.000346）。既定 `inter` が有利。 |
+| `rank_key` | `inter` | **最終順位**（出力モードの並べ替え）のキー。`inter`=分子間のみ（既定、Vina の `REMARK VINA RESULT` の基準）/ `inter_intra`=分子間＋分子内（**AutoDock Vina の `poses.sort()` と同じ**）/ `objective`=polish の全目的関数。別名 `inter+intra` / `total` も可。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。`inter_intra` は 1 位が 1/3 の run で入れ替わるが top-1 は落ちる（HOLOGAP tier F −28 run p=0.0203、Astex でも劣る）ので既定は `inter`。 |
 | `rank_by_objective` | false | 候補の保持と最終順位を**全目的関数**（分子間＋箱の罰則＋分子内＋ねじれ）で付けるか。**既定 false** は AutoDock Vina と同じで、最終順位は分子間だけで付ける。 |
 | `metal_coord_radius` | 1.2 | 金属が**水素結合の受容原子**（N/O）と対になるときの実効半径（Å）。**1.2 = AutoDock Vina。** 4 つの組（Zn-N, Zn-O, 他の金属-N, 他の金属-O）だけに効き、炭素や硫黄など受容原子でない相手は 1.2 のまま。 |
 | `[run.metal_radii]` | 全組 1.2 | 組ごとに実効半径を指定する表（`zn_n` / `zn_o` / `zn_ndon` / `zn_s` / `zn_f` / `zn_c` / `zn_p` / `other_n` / `other_o` / `other_ndon` / `other_s` / `other_f` / `other_c` / `other_p`）。省略した欄は `metal_coord_radius` の値。受容原子でない相手に届くのはこの表だけ。 |
@@ -382,126 +382,64 @@ scoring  = "grid"                # ★ 速度のため grid 推奨（既定は "
 
 #### モード別の既定値
 
-`[run]` の各パラメータは、**探索モードごとに別の既定値**を持てる。設定ファイルで
-**明示されていないキーだけ**がモード別の値になり、**明示した値は常に優先される**。
-
-実効モードは `--search`（CLI）> `[run] search` > `tpe`（既定）の順で決まる。
-モード別既定が入った項目は起動時に表示される。
+`[run]` の各パラメータは**探索モードごとに別の既定値**を持てる。**明示されていないキー
+だけ**がモード別の値になり、**明示した値は常に優先される**。実効モードは `--search`
+（CLI）> `[run] search` > `tpe`（既定）の順。入った項目は起動時に表示される。
 
 ```
 Mode defaults applied          : n_runs = 1, n_pool_modes = 40
 ```
 
-現在の設定（`config.rs` の `mode_defaults`）:
+`config.rs` の `mode_defaults`:
 
-| キー | `tpe` | `drift` / `drift_qvina2` | `vina` / `qvina2` | 全モード共通の既定 |
+| キー | `tpe` | `drift` / `drift_qvina2` | `vina` / `qvina2` | 全モード共通 |
 |---|---|---|---|---|
 | `n_runs` | **1** | **60** | **8** | （モード別のみ） |
 | `n_pool_modes` | **40** | 20 | 20 | 20 |
 
+**`n_pool_modes` の必要量は `n_runs` で決まる。** run 間マージへの供給は
+`n_runs × n_pool_modes` なので、`n_runs` が小さいモードほど大きなプールが要る。
+`tpe` が 40 なのは `n_runs`=1 で 1 本のプールしか供給源が無いため。
+
+HOLOGAP v0.1 tier F（3249 run）の実測: `tpe` は 20→40 で sampling が
+37.9% (1230/3249) → 39.6% (1285/3249)（+55 run, p<1e-4）、CPU +1.8%。40→60 は
++9 run（p=0.064）で有意性を失うので 40 で止めた。`drift` は 20→5 で −33 run
+（p=0.00022）、`vina` は 20→5 で −177 run（p=1.7e-49）落ちるが CPU は変わらないため
+20 のままにした。**`n_pool_modes` は top-1 を動かさない**（3 モードすべてで有意差なし）。
+
 モード別既定を持たない保持関連の項目は全モード共通である:
 `polish_modes` 20 / `n_output_modes` 9 / `cluster_rmsd` 2.0 Å / `min_rmsd` 1.0 Å /
-`rank_key` `inter` / `intra_14_scale` 0.0。**このうち `min_rmsd`・`n_output_modes`・
-`intra_14_scale` は AutoDock Vina と同じ値**で、`n_pool_modes`・`polish_modes` は
-Vina（CLI 既定 9）より広い。`rank_key` は Vina（`inter + intra`）と意図的に違える
-（`inter_intra` は実測で劣る。§3 の `rank_key` の行を参照）。
-
-`tpe` の `n_pool_modes` が 40 なのは、`n_runs`=1 で **run 間マージに入る候補が 1 本の
-プール分しかない**ため。HOLOGAP v0.1 tier F（3249 run）の実測:
-
-| `n_pool_modes` | top-1 | sampling | 出力 N | 出力枠 9 を埋める run | CPU 比 |
-|---|---|---|---|---|---|
-| 9 | 22.4% (727/3249) | 34.3% (1114/3249) | 4.36 | 0.5% (17/3249) | 1.000 |
-| 20 | 22.4% (727/3249) | 37.9% (1230/3249) | 7.10 | 43.0% (1398/3249) | 1.011 |
-| 30 | 22.3% (724/3249) | 38.9% (1265/3249) | 8.06 | 68.4% (2221/3249) | 1.021 |
-| **40** | 22.3% (724/3249) | **39.6% (1285/3249)** | 8.50 | 82.3% (2674/3249) | **1.029** |
-| 60 | 22.3% (723/3249) | 39.8% (1294/3249) | 8.83 | 93.2% (3027/3249) | 1.037 |
-
-逐次の sampling の利得は +116（p=1.1e-31）→ +35（p=7.9e-08）→ +20（p=8.8e-05）→
-**+9（p=0.064）** と逓減し、40→60 で有意性を失う。そこで 40 で止めている。
-**top-1 はどの段でも動かない**（9→60 の累積で −4 run、各遷移すべて有意差なし）。
-`n_pool_modes` は保持するポーズ数を増やすだけで、順位付けの能力は変えない。
-Astex 85 標的 × 3 seed（対称性考慮 RMSD）でも向きは一致する（sampling +2 run、
-255 run では有意差を検出できない）。
-
-`drift`（`n_runs`=60）と `vina`（`n_runs`=8）は 20 のままである。下げる余地が無いことを
-HOLOGAP tier F（3249 run）で確かめた:
-
-| モード | `n_pool_modes` | top-1 | sampling | 出力枠 9 を埋める run | CPUh |
-|---|---|---|---|---|---|
-| `drift` | 5 | 24.8% (806/3249) | 42.6% (1385/3249) | 75.9% (2465/3249) | 21.320 |
-| `drift` | 10 | 24.8% (806/3249) | 43.2% (1405/3249) | 90.6% (2945/3249) | 21.371 |
-| `drift` | 15 | 24.8% (806/3249) | 43.5% (1413/3249) | 96.0% (3120/3249) | 21.399 |
-| `drift` | **20** | 24.8% (806/3249) | **43.6% (1418/3249)** | 98.0% (3184/3249) | 21.391 |
-| `vina` | 5 | 23.7% (769/3249) | 35.3% (1148/3249) | 10.3% (335/3249) | 38.316 |
-
-`drift` は 5 で sampling が −33 run（p=0.00022）、`vina` は 5 で **−177 run**（p=1.7e-49）
-落ちる。一方 **CPU は変わらない**（`drift` 21.320 対 21.391 CPUh、`vina` 38.316 対
-38.387 CPUh、`evals/run` はいずれも 1.000 倍）。探索本体が計算量を支配し、保持処理は
-無視できる規模なので、**下げても安くならず精度だけ落ちる**。
-
-#### 必要な `n_pool_modes` は `n_runs` で決まる
-
-run 間マージへの供給は `n_runs × n_pool_modes` である。`n_runs` が小さいモードほど
-大きなプールが必要になる。
-
-| モード | `n_runs` | `n_pool_modes`=5 のときの供給 | そのときの出力枠 9 の充足 | 既定 |
-|---|---|---|---|---|
-| `tpe` | 1 | 5 | （未測定。9 で 0.5% (17/3249)） | **40** |
-| `vina` / `qvina2` | 8 | 40 | 10.3% (335/3249) | 20 |
-| `drift` / `drift_qvina2` | 60 | 300 | 75.9% (2465/3249) | 20 |
-
-供給が 40 件では 2.0 Å 以上離れた代表を 9 件そろえられず、300 件なら足りる。
-
-#### `n_pool_modes` は sampling 専用のノブである
-
-**3 モードすべてで top-1 が動かない。**
-
-| モード | スキャン範囲 | top-1 の変化 | 判定 |
-|---|---|---|---|
-| `tpe` | 9 → 60 | −4 run | 各遷移すべて有意差なし |
-| `drift` | 5 → 20 | **±0 run（不一致 0 件）** | p=1 |
-| `vina` | 5 → 20（`polish_modes` 9） | +3 run | p=0.453 |
-
-`n_pool_modes` は保持するポーズの数を増やすだけで、順位付けの能力は変えない。
-ドッキング成功率（top-1）を上げたいなら別の軸が必要である。
+`rank_key` `inter` / `intra_14_scale` 0.0。`min_rmsd`・`n_output_modes`・
+`intra_14_scale` は AutoDock Vina と同じ値で、`n_pool_modes`・`polish_modes` は
+Vina（CLI 既定 9）より広い。`rank_key` は Vina（`inter + intra`）と意図的に違える。
 
 **新しいモード別既定を足すには `mode_defaults` にキー名と値を 1 行加えるだけでよい。**
-注入は TOML の生ドキュメント段で行うため、`[run]` の全 51 パラメータに使える
-（フィールドごとの分岐は不要）。
+注入は TOML の生ドキュメント段で行うため、`[run]` の全パラメータに使える。
 
 #### ポーズ保持の 3 段と、それぞれの上限
 
-ポーズは 3 段で絞られ、各段の上限は**独立した別の変数**が持つ。前段が後段より狭いと後段の指定値には
-届かないが、動作上の問題はないので起動時に警告だけ出して続行する。
+ポーズは 3 段で絞られ、各段の上限は**独立した別の変数**が持つ。前段が後段より狭いと
+後段の指定値には届かないが、動作上の問題はないので起動時に警告だけ出して続行する。
 
-| 段 | 何をするか | 上限 | 既定 | RMSD 閾値 | AutoDock Vina の対応 |
+| 段 | 何をするか | 上限 | 既定 | RMSD 閾値 | AutoDock Vina |
 |---|---|---|---|---|---|
-| 1. run 内プール | 各 run が訪れた局所最小を受理/非受理を問わず保持（`cluster_insert`） | `n_pool_modes` | **20** | `min_rmsd` 1.0 | `num_saved_mins` = `n_poses` = **9** |
-| 2. run 間マージ | 全 run のプールを集約し大域ソート＋貪欲クラスタで代表を選び、**全件を厳密 f64 で精密化** | `polish_modes` | **20** | `cluster_rmsd` 2.0 | `merge_output_containers` の `max_size = mc.num_saved_mins` = **9**（閾値は 2 Å 固定） |
+| 1. run 内プール | 各 run が訪れた局所最小を受理/非受理を問わず保持（`cluster_insert`） | `n_pool_modes` | **20**（tpe は 40） | `min_rmsd` 1.0 | `num_saved_mins` = `n_poses` = **9** |
+| 2. run 間マージ | 全 run のプールを集約し大域ソート＋貪欲クラスタで代表を選び、**全件を厳密 f64 で精密化** | `polish_modes` | **20** | `cluster_rmsd` 2.0 | merge の `max_size` = **9**（閾値は 2 Å 固定） |
 | 3. 最終出力 | 精密化でポーズが寄るので再クラスタし、`rank_key` 昇順で出力 | `n_output_modes` | **9** | `cluster_rmsd` 2.0 | `--num_modes` = 9 |
 
-**既定 20 / 20 / 9 は AutoDock Vina（9 / 9 / 9）より広い保持である**（2026-11-27 に 9/9/9 から変更）。
-変更の根拠は Vina への追従ではなく実測である。Vina の CLI 既定が 9/9/9 であることは
-`main.cpp` の `v.global_search(exhaustiveness, num_modes, min_rmsd, max_evals)`、
-`vina.cpp` の `parallelmc.mc.num_saved_mins = n_poses;`、`parallel_mc.cpp` の
-`merge_output_containers(task_container, out, mc.min_rmsd, mc.num_saved_mins);` から辿れる
-（`monte_carlo.cpp` の `// 20 - max size` は古いコメントで、`monte_carlo.h` の既定
-`num_saved_mins(50)` も `vina.cpp` が上書きするため効かない）。
-探索の評価回数は上限に依らずほぼ不変で、増分は保持処理だけである（`n_pool_modes` を 1000 まで
-上げても 1.23 倍、`evals` は 1.004 倍。HOLOGAP の 1 系で実測）。
+**既定は AutoDock Vina（9/9/9）より広い保持である**（2026-11-27 に 9/9/9 から変更。
+根拠は Vina への追従ではなく実測）。Vina が 9/9/9 であることは `main.cpp` の
+`v.global_search(exhaustiveness, num_modes, ...)`、`vina.cpp` の
+`parallelmc.mc.num_saved_mins = n_poses;`、`parallel_mc.cpp` の
+`merge_output_containers(..., mc.num_saved_mins);` から辿れる（`monte_carlo.cpp` の
+`// 20 - max size` は古いコメント、`monte_carlo.h` の `num_saved_mins(50)` も
+`vina.cpp` が上書きする）。
 
-HOLOGAP v0.1 tier F（3249 run）での 9/9/9 からの変化:
-
-| 変更 | top-1 | sampling | CPU |
-|---|---|---|---|
-| `n_pool_modes` 9→20 | 不変（不一致 1 対 1, p=1） | 34.3% (1114/3249) → 37.8% (1228/3249)（+114, p=2.8e-33） | +0.6% |
-| `polish_modes` 9→20（tpe, `n_runs`=1） | 不変（不一致 0 件） | 37.8% (1228/3249) → 37.9% (1230/3249)（+2, p=0.79） | +0.3% |
-| `polish_modes` 9→20（drift, `n_runs`=60） | 不変（不一致 1 件） | 42.9% (1394/3249) → 43.6% (1418/3249)（+24, p=0.0027） | +0.4% |
-
+探索の評価回数は上限に依らずほぼ不変で、増分は保持処理だけである（`n_pool_modes` を
+1000 まで上げても CPU 1.23 倍・`evals` 1.004 倍。HOLOGAP の 1 系で実測）。
 `polish_modes` はマージ段への供給（`n_runs` × `n_pool_modes`）が足りてはじめて効く。
-`n_runs`=1 の tpe では 1 プール分しか集まらず 2.0 Å クラスタで 9 件前後で尽きるため効果は小さい。
-`n_runs`=60 の drift では出力枠 9 を埋める run が 61% (1985/3249) → 98% (3184/3249) に増える。
+9→20 で `n_runs`=60 の drift は sampling +24 run（p=0.0027、出力枠 9 を埋める run が
+61% (1985/3249) → 98% (3184/3249)）、`n_runs`=1 の tpe は +2 run（p=0.79）。
 
 警告は 2 種類ある。
 
