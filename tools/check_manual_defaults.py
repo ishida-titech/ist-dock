@@ -81,6 +81,38 @@ def norm(x):
     return x.replace("**", "").replace("`", "").strip().strip('"').strip("'")
 
 
+def prose_default_claims():
+    """MANUAL.md / configs の**散文・コメント**にある「既定は X」という主張を拾う
+
+    2026-11-28 に、MANUAL の既定値表は正しいのに設定例のコメントが
+    `scoring` の既定を "direct"（実際は grid）と書いていた誤りを見逃した。
+    表だけ見ていては足りないので、`既定は "X"` の形の主張も実装と突き合わせる。
+    """
+    # 「既定は X」を拾う。ただし **ist-dock 自身の既定**に限る。
+    # AutoDock Vina など他エンジンの既定を述べている行（「Vina の CLI 既定は 9」）は
+    # 比較対象が違うので除く。直前に別エンジン名があるかで判定する。
+    pat = re.compile(r'既定は\s*[`"]?([A-Za-z0-9_.]+)[`"]?')
+    other_engine = re.compile(r"(Vina|AutoDock|QuickVina|qvina)[^。]{0,24}既定は")
+    out = []
+    for f in (MAN, ROOT / "configs/dock.example.toml",
+              ROOT / "configs/screen.example.toml"):
+        if not f.exists():
+            continue
+        for n, line in enumerate(f.read_text(encoding="utf-8").split("\n"), 1):
+            if line.lstrip().startswith("|"):
+                continue  # 表は manual_rows 側で検査する
+            m = pat.search(line)
+            if not m:
+                continue
+            if other_engine.search(line):
+                continue  # 他エンジンの既定を述べている行
+            # 同じ行で言及されているキー名を拾う（`key` か key = の形）
+            keys = set(re.findall(r"`(\w+)`", line)) | set(
+                re.findall(r"^\s*#?\s*(\w+)\s*=", line))
+            out.append((f.name, n, m.group(1), keys, line.strip()[:90]))
+    return out
+
+
 def main():
     src, rows = source_defaults(), manual_rows()
     mkeys = mode_default_keys()
@@ -111,15 +143,45 @@ def main():
         checked += 1
         if not ok:
             ng.append((key, a, b))
-    print(f"検査 {checked} 件 / 対象外 {len(skipped)} 件 / 表の行 {len(rows)} 件")
+    # 散文・コメント中の「既定は X」を実装と突き合わせる
+    mkeys = mkeys  # noqa: F841  (上で定義済み)
+    prose_ng = []
+    prose_checked = 0
+    for fname, n, claimed, keys, text in prose_default_claims():
+        cand = [k for k in keys if k in src or k in EXPECT or k in mkeys]
+        if not cand:
+            continue  # どのキーの既定を指すか決まらない行は対象外
+        key = cand[0]
+        prose_checked += 1
+        if key in mkeys:
+            prose_ng.append((fname, n, key, claimed,
+                             "モード別既定なのに固定値を主張", text))
+            continue
+        want = norm(str(EXPECT.get(key, src.get(key, ""))))
+        got = norm(claimed)
+        try:
+            ok = abs(float(got) - float(want)) < 1e-9
+        except ValueError:
+            ok = got.lower() == want.lower()
+        if not ok:
+            prose_ng.append((fname, n, key, got, want, text))
+    print(f"検査 {checked} 件 / 対象外 {len(skipped)} 件 / 表の行 {len(rows)} 件 "
+          f"/ 散文の既定主張 {prose_checked} 件")
     for key, why in skipped:
         print(f"  skip {key}: {why}")
-    if ng:
-        print(f"\nNG {len(ng)} 件（MANUAL.md の記載が実装と違う）:")
-        for key, a, b in ng:
-            print(f"  {key}: MANUAL={a} / 実装={b}")
+    if ng or prose_ng:
+        if ng:
+            print(f"\nNG {len(ng)} 件（既定値表が実装と違う）:")
+            for key, a, b in ng:
+                print(f"  {key}: MANUAL={a} / 実装={b}")
+        if prose_ng:
+            print(f"\nNG {len(prose_ng)} 件（散文・コメントの既定主張が実装と違う）:")
+            for row in prose_ng:
+                fname, n, key, got, want, text = row
+                print(f"  {fname}:{n} {key}: 主張={got} / 実装={want}")
+                print(f"    {text}")
         return 1
-    print("\nOK  MANUAL.md の既定値表は config.rs と一致")
+    print("\nOK  既定値表と散文の既定主張はどちらも config.rs と一致")
     return 0
 
 

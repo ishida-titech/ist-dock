@@ -343,7 +343,7 @@ size   = [20.0, 20.0, 20.0]      # ボックス寸法 [x,y,z] Å（必須）
 [run]
 seed     = 42
 n_runs   = 8                     # 省略可（未指定ならモード別既定: tpe=1, vina/qvina2=8, drift/drift_qvina2=60）
-scoring  = "grid"                # ★ 速度のため grid 推奨（既定は "direct"）
+scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32) で精度トレードオフあり
 ```
 
 ### `[run]` パラメータと既定値
@@ -526,7 +526,7 @@ Vina（CLI 既定 9）より広い。`rank_key` は Vina（`inter + intra`）と
 | `prune_threshold` | 0.0 | seed の目的関数がこれを上回るクラスタは子を全スキップ（一括棄却）。 |
 | `local_iters` | 120 | 子分子の R 基 torsion 局所最適化の最大反復。 |
 
-> **推奨**: 速度重視なら `scoring = "grid"` を明示。grid は受容体ポテンシャルをオンデマンドで補間し、探索を
+> **`grid` は既定なので明示は不要**。grid は受容体ポテンシャルをオンデマンドで補間し、探索を
 > 大幅高速化する（最終 polish と報告スコアは厳密 f64 のまま）。
 
 ### クラスタライブラリ・マニフェスト（`screen` の `<library.toml>`）
