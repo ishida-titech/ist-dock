@@ -123,7 +123,9 @@ See `MANUAL.md` §3 for the three retention caps and the measurements behind eac
 `--ranking vina` *(default)* keeps the search-time ranking and uses the final polish only to
 refine coordinates — AutoDock Vina's convention. `--ranking polish` re-ranks by the exact
 energy after polishing, which follows the scoring function's global minimum faithfully and
-therefore also picks up deep false minima. `MANUAL.md` §3 has the measurement.
+therefore also picks up deep false minima. Available on both `dock` and `screen` (in `screen`
+it affects the seed docking only). Each output MODEL carries its scores as `REMARK` lines,
+including a Vina-compatible `REMARK VINA RESULT`. `MANUAL.md` §3 has the measurement.
 
 Inputs and outputs are AutoDock PDBQT; prepare receptors/ligands with the usual tools (e.g. Meeko / AutoDockTools). Parallelism is controlled by `RAYON_NUM_THREADS`.
 

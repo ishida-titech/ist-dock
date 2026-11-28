@@ -234,12 +234,101 @@ impl Default for SearchParams {
     }
 }
 
+/// **最終候補の選択に使える特徴量**。`Ranking` の各手法はこの構造体だけを見てキーを作る。
+///
+/// 新しい観点（例: 占有体積、受容体との接触数）を足すときは、ここにフィールドを足し、
+/// 作る場所（`search` の polish 段と最終クラスタ段）で埋め、`Ranking::keys` に式を書く。
+/// エネルギー以外の量も同じ枠で扱えるようにしてある。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PoseFeatures {
+    /// **探索時**の順位キー（run 内プールが持つ inter）。polish 前の値。
+    pub search_key: f64,
+    /// polish 後の**厳密** inter（分子間項、cap 無し）。
+    pub exact_inter: f64,
+    /// polish 後の**厳密** intra（分子内項、cap 無し）。
+    pub exact_intra: f64,
+    /// polish の目的関数値（inter + 箱の罰則 + 水 + intra + ねじれ）。
+    pub objective: f64,
+    /// この代表に畳み込まれた候補の数。同じ run が何度も訪れた重複も数える。
+    pub cluster_size: usize,
+    /// この代表に寄与した**独立 run の数**（重複を数えない）。`n_runs`=1 なら常に 1。
+    pub n_runs_hit: usize,
+}
+
+/// 順位キー。**昇順＝上位**。主キーが同点のとき副キーで決める。
+///
+/// 「大きいほど上位」の量（クラスタの大きさなど）は符号を反転して入れる。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoseKey(pub f64, pub f64);
+
+impl PoseKey {
+    /// 昇順比較。NaN は等価扱い（キーに NaN が来るのは異常なので順序を崩さないことだけ保証する）。
+    fn cmp_asc(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .partial_cmp(&other.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| self.1.partial_cmp(&other.1).unwrap_or(std::cmp::Ordering::Equal))
+    }
+}
+
+/// `Ranking` の各手法が特徴量からキーを作る。
+pub trait RankingKeys {
+    /// **最終順位**のキー（昇順＝上位）。
+    fn keys(&self, f: &PoseFeatures, rank_key: RankKey) -> PoseKey;
+    /// **クラスタの代表を選ぶ**ときのキー（昇順＝代表になる）。
+    ///
+    /// 最終順位と分ける理由: クラスタの大きさは畳み込みが済むまで分からないので、
+    /// 代表の選抜にはエネルギーを使う必要がある。エネルギー系の手法では最終順位と同じ値。
+    fn cluster_key(&self, f: &PoseFeatures, rank_key: RankKey) -> f64;
+    /// この手法が**クラスタの統計**（`cluster_size` / `n_runs_hit`）を順位に使うか。
+    ///
+    /// 出力の REMARK に統計を書くかの判定に使う。エネルギーだけで決める手法では
+    /// 順位の根拠にならないので書かない。大きさを使う手法を足したら `true` を返す。
+    fn uses_cluster_stats(&self) -> bool;
+}
+
+impl RankingKeys for Ranking {
+    fn keys(&self, f: &PoseFeatures, rank_key: RankKey) -> PoseKey {
+        match self {
+            // 探索時キーで決める。同点なら厳密 inter。
+            Ranking::Vina => PoseKey(f.search_key, f.exact_inter),
+            // polish 後の厳密値で決める。同点なら探索時キー。
+            Ranking::Polish => PoseKey(polish_key(f, rank_key), f.search_key),
+        }
+    }
+
+    fn cluster_key(&self, f: &PoseFeatures, rank_key: RankKey) -> f64 {
+        match self {
+            Ranking::Vina => f.search_key,
+            Ranking::Polish => polish_key(f, rank_key),
+        }
+    }
+
+    fn uses_cluster_stats(&self) -> bool {
+        match self {
+            // どちらもエネルギーだけで決めるので、統計は順位の根拠にならない。
+            Ranking::Vina | Ranking::Polish => false,
+        }
+    }
+}
+
+/// `Ranking::Polish` が使う polish 後のエネルギー（`rank_key` で項を選ぶ）。
+fn polish_key(f: &PoseFeatures, rank_key: RankKey) -> f64 {
+    match rank_key {
+        RankKey::Inter => f.exact_inter,
+        RankKey::InterIntra => f.exact_inter + f.exact_intra,
+        RankKey::Objective => f.objective,
+    }
+}
+
 /// ドッキング結果。
 pub struct DockResult {
     pub conf: Conformation,
     /// 順位キー = **exact intermolecular energy（= Vina affinity 基準, kcal/mol）**。モードは昇順（[0]=最良）。
     /// full objective(inter+intra) ではない（大リガンドで intra 歪みが affinity 良好な near-native を捨てないため）。
     pub energy: f64,
+    /// このモードの特徴量。順位の根拠を呼び出し側（出力の REMARK 行など）で再現できる。
+    pub features: PoseFeatures,
 }
 
 /// per-run の MC ステップ数を自動算出する。`SearchParams.n_steps == 0` のとき使う。
@@ -442,57 +531,57 @@ pub fn dock_constrained(
     // polish_modes は n_output_modes から独立（整合は CLI 層が警告する）。
     // 代表のキーは inter（=affinity 基準）＝affinity の良い near-native を精密化候補へ確実に残す。
     let mut total_evals: u64 = per_run.iter().map(|(_, e, _)| e).sum();
-    let all: Vec<(Conformation, f64)> = per_run.into_iter().flat_map(|(r, _, _)| r).collect();
+    // 候補に run 番号を付ける（クラスタの寄与 run 数を数えるため）。
+    let all: Vec<(Conformation, f64, usize)> = per_run
+        .into_iter()
+        .enumerate()
+        .flat_map(|(run_idx, (r, _, _))| {
+            r.into_iter().map(move |(c, e)| (c, e, run_idx))
+        })
+        .collect();
     let polish_cap = params.polish_modes;
-    let reps = cluster_poses(lig, all, params.cluster_rmsd, polish_cap);
+    let reps = cluster_merge(lig, all, params.cluster_rmsd, polish_cap);
 
     // 各代表を **厳密 f64 表面**で厚く精密化（grid/f32 の平滑化ズレを補正）。**最適化目標は full objective
-    // (inter+intra)**（ポーズを物理的に妥当に保つ, Vina と同一）。ただし精密化後の**順位付けは exact inter
-    // (=Vina affinity 基準)** で行う: intra 歪みの大きい near-native を低歪み decoy に負けて捨てないため。
+    // (inter+intra)**（ポーズを物理的に妥当に保つ, Vina と同一）。順位付けは `params.ranking` が決める。
     let polish_scratch = RefCell::new(EvalScratch::default());
     // polish は厳密 f64・cap 無し（authentic）。融合 value_grad（値＋勾配をバッファに書く）。
     let exact_value_grad = |c: &Conformation, g: &mut Vec<f64>| {
         eval_value_grad(lig, scorer, &mut polish_scratch.borrow_mut(), c, true, f64::INFINITY, g)
     };
-    let polished: Vec<(Conformation, f64)> = reps
+    // polish 後に特徴量を全部そろえる。どの `ranking` でも同じ特徴量から選ぶので、
+    // 手法を足しても探索側には手を入れずに済む。
+    let polished: Vec<(Conformation, PoseFeatures)> = reps
         .into_iter()
-        .map(|(conf, pre_key)| {
-            let r = minimize_free(conf, &exact_value_grad, params.polish_iters, &free_dofs);
-            // 最終候補の選び方（`params.ranking`）。
-            //
-            // Vina（既定）: 探索時のキー（`pre_key` = プールが持つ inter）をそのまま通し、
-            //   polish は**座標の精密化だけ**に使う。AutoDock Vina と同じ規約で、
-            //   `poses.sort()` を再スコアの前の `e` で行い再ソートしないのに対応する。
-            //   Astex で ist-dock だけが厳密 argmax に張り付き、Vina/GWOvina が同じポーズを
-            //   生成しても 2〜6 位に置いていた（厳密 argmax ≠ 自前 1 位: ist 1.2% (1/84) /
-            //   vina 10.6% (9/85) / gwovina 17.6% (15/85)）ため、既定をこちらにした。
-            //
-            // Polish: polish 後の厳密値で付け直す（2026-11-28 より前の挙動）。設計意図は
-            //   「intra 歪みの大きい near-native を低歪み decoy に負けて捨てない」ことだが、
-            //   深い誤極小も忠実に選んでしまう。`rank_key` はこちらでのみ効く。
-            let key = match params.ranking {
-                Ranking::Vina => pre_key,
-                Ranking::Polish => match params.rank_key {
-                    RankKey::Objective => r.energy,
-                    RankKey::Inter => scorer.intermolecular(&lig.scored_atoms(&r.conf)),
-                    RankKey::InterIntra => {
-                        let atoms = lig.scored_atoms(&r.conf);
-                        // polish と同じ厳密面に揃える（cap 無し = authentic）。
-                        scorer.intermolecular(&atoms) + lig.intramolecular(&atoms, f64::INFINITY)
-                    }
-                },
+        .map(|rep| {
+            let r = minimize_free(rep.conf, &exact_value_grad, params.polish_iters, &free_dofs);
+            let atoms = lig.scored_atoms(&r.conf);
+            let f = PoseFeatures {
+                search_key: rep.key,
+                exact_inter: scorer.intermolecular(&atoms),
+                exact_intra: lig.intramolecular(&atoms, f64::INFINITY),
+                objective: r.energy,
+                cluster_size: rep.size,
+                n_runs_hit: rep.runs,
             };
-            (r.conf, key)
+            (r.conf, f)
         })
         .collect();
     total_evals += polish_scratch.borrow().evals;
 
-    // 精密化でポーズが寄りうるので再クラスタ・再ソート → 上位モード（inter 昇順, [0]=affinity 最良）。
-    // DockResult.energy は順位キー＝inter（分子間項）。cmd_dock は per-mode で affinity/intra を別途再計算する。
-    let modes = cluster_poses(lig, polished, params.cluster_rmsd, params.n_output_modes)
-        .into_iter()
-        .map(|(conf, inter)| DockResult { conf, energy: inter })
-        .collect();
+    // 精密化でポーズが寄りうるので再クラスタ（大きさと寄与 run 数はここで合算される）、
+    // そのあと `params.ranking` のキーで並べて上位 n_output_modes を出す。
+    // **クラスタリングと選抜を分けている**のは、クラスタの大きさが畳み込み後にしか
+    // 分からないため。エネルギー系の手法では代表選抜キーと最終順位キーが一致するので、
+    // 分けても結果は変わらない。
+    let modes = select_modes(
+        lig,
+        polished,
+        params.cluster_rmsd,
+        params.n_output_modes,
+        params.ranking,
+        params.rank_key,
+    );
     (modes, total_evals)
 }
 
@@ -500,25 +589,104 @@ pub fn dock_constrained(
 /// 同一モード（キーの低い方＝先に来る方が代表）、無ければ新代表。代表＝区別される最低キーのポーズ群
 /// （最大 cap 個）。決定論的（安定ソート＋入力順）。**キーは inter（=Vina affinity 基準）**（呼び出し側が
 /// そう渡す）＝affinity の良い near-native を低歪み decoy に負けて捨てない。
-fn cluster_poses(
+/// クラスタの代表と、その代表に畳み込まれた候補の統計。
+struct ClusterRep {
+    conf: Conformation,
+    /// 代表のキー（この段では探索時 inter）。
+    key: f64,
+    /// 畳み込まれた候補数（重複を含む）。
+    size: usize,
+    /// 寄与した独立 run の数（重複を数えない）。
+    runs: usize,
+}
+
+/// **run 間マージ**。キー昇順の greedy RMSD クラスタリングで代表を選び、各代表に
+/// 畳み込まれた候補数と寄与 run 数を数える。候補をキー昇順で処理するので、代表は
+/// 各クラスタ内で最低キーのポーズになる。`cap` 件に達したら打ち切る。
+///
+/// 統計（`size` / `runs`）は `Ranking::ClusterSize` / `RunHits` が使う。**打ち切り後の
+/// 候補も既存代表への帰属だけは数える**（打ち切ったからといって大きさを取りこぼさない）。
+fn cluster_merge(
     lig: &LigandModel,
-    mut cands: Vec<(Conformation, f64)>,
+    mut cands: Vec<(Conformation, f64, usize)>,
     threshold: f64,
     cap: usize,
-) -> Vec<(Conformation, f64)> {
+) -> Vec<ClusterRep> {
     cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut reps: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
-    for (conf, e) in cands {
+    // (代表 conf, キー, 代表の scored 座標, 畳み込み数, 寄与 run 集合)
+    let mut reps: Vec<(Conformation, f64, Vec<Vec3>, usize, Vec<usize>)> = Vec::new();
+    for (conf, e, run_idx) in cands {
         let pos = lig.scored_positions(&conf);
-        if reps.iter().any(|(_, _, rpos)| rmsd(&pos, rpos) < threshold) {
-            continue; // 既存モードに支配される（より高エネルギー）
+        if let Some(r) = reps.iter_mut().find(|(_, _, rpos, _, _)| rmsd(&pos, rpos) < threshold) {
+            // 既存モードに支配される（より高エネルギー）。帰属だけ数える。
+            r.3 += 1;
+            if !r.4.contains(&run_idx) {
+                r.4.push(run_idx);
+            }
+            continue;
         }
-        reps.push((conf, e, pos));
         if reps.len() >= cap {
-            break;
+            // 代表の枠は尽きたが、以降の候補も既存代表に帰属しうるので走査は続ける
+            // （上の `find` で数えられる）。新しい代表は作らない。
+            continue;
         }
+        reps.push((conf, e, pos, 1, vec![run_idx]));
     }
-    reps.into_iter().map(|(c, e, _)| (c, e)).collect()
+    reps.into_iter()
+        .map(|(conf, key, _, size, runs)| ClusterRep { conf, key, size, runs: runs.len() })
+        .collect()
+}
+
+/// **最終出力の選抜**。polish 後のポーズを再クラスタして大きさと寄与 run 数を合算し、
+/// `ranking` のキーで並べて上位 `cap` 件を返す。
+///
+/// クラスタの代表は `Ranking::cluster_key`（エネルギー系）で選び、並べ替えは
+/// `Ranking::keys` で行う。この 2 段に分けているので、クラスタの大きさのように
+/// 畳み込み後にしか決まらない量でも選抜に使える。
+fn select_modes(
+    lig: &LigandModel,
+    mut cands: Vec<(Conformation, PoseFeatures)>,
+    threshold: f64,
+    cap: usize,
+    ranking: Ranking,
+    rank_key: RankKey,
+) -> Vec<DockResult> {
+    // 代表選抜キーの昇順に処理する（各クラスタの代表がそのキーで最良になる）。
+    cands.sort_by(|a, b| {
+        ranking
+            .cluster_key(&a.1, rank_key)
+            .partial_cmp(&ranking.cluster_key(&b.1, rank_key))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut reps: Vec<(Conformation, PoseFeatures, Vec<Vec3>, Vec<usize>)> = Vec::new();
+    for (conf, f) in cands {
+        let pos = lig.scored_positions(&conf);
+        if let Some(r) = reps.iter_mut().find(|(_, _, rpos, _)| rmsd(&pos, rpos) < threshold) {
+            // 同じモードに畳み込む。大きさは足し、寄与 run は重複を除いて足す。
+            r.1.cluster_size += f.cluster_size;
+            r.3.push(f.n_runs_hit);
+            continue;
+        }
+        reps.push((conf, f, pos, vec![f.n_runs_hit]));
+    }
+    // 寄与 run 数は厳密な和集合を取れない（run 番号を polish 後まで持ち回していない）ので、
+    // 畳み込まれた代表の最大値を使う。**過小評価になりうる**ことを明記しておく。
+    let mut out: Vec<(Conformation, PoseFeatures)> = reps
+        .into_iter()
+        .map(|(conf, mut f, _, runs)| {
+            f.n_runs_hit = runs.into_iter().max().unwrap_or(f.n_runs_hit);
+            (conf, f)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        ranking
+            .keys(&a.1, rank_key)
+            .cmp_asc(&ranking.keys(&b.1, rank_key))
+    });
+    out.truncate(cap);
+    out.into_iter()
+        .map(|(conf, features)| DockResult { conf, energy: features.exact_inter, features })
+        .collect()
 }
 
 /// 局所最小を per-run プールへクラスタ挿入（近傍代表より `rank` が低ければ置換、無ければ追加、cap 超過で
@@ -1372,39 +1540,61 @@ TORSDOF 0
     }
 
     #[test]
-    fn cluster_poses_separates_modes_and_keeps_lowest() {
+    fn cluster_merge_separates_modes_and_keeps_lowest() {
         let mol = pdbqt::parse_str(LIG).unwrap();
         let lig = LigandModel::new(&mol);
         let id = Conformation::identity(lig.n_torsions());
 
-        // モード A: 原点近傍に 2 ポーズ（0Å e=-5, 0.5Å e=-6）→ 同一クラスタ、代表は -6。
-        // モード B: 10Å 離れ e=-4 → 別クラスタ。
+        // モード A: 原点近傍に 2 ポーズ（0Å e=-5 run0, 0.5Å e=-6 run1）→ 同一クラスタ、代表は -6。
+        // モード B: 10Å 離れ e=-4 run0 → 別クラスタ。
         let cands = vec![
-            (id.clone(), -5.0),
-            (translated(&id, 0.5), -6.0),
-            (translated(&id, 10.0), -4.0),
+            (id.clone(), -5.0, 0usize),
+            (translated(&id, 0.5), -6.0, 1usize),
+            (translated(&id, 10.0), -4.0, 0usize),
         ];
-        let reps = cluster_poses(&lig, cands, 2.0, 9);
+        let reps = cluster_merge(&lig, cands, 2.0, 9);
         assert_eq!(reps.len(), 2, "2 distinct modes expected");
         // 昇順: [0]=モードA代表(-6), [1]=モードB(-4)。
-        assert!((reps[0].1 - (-6.0)).abs() < 1e-9, "lowest-energy rep of mode A");
-        assert!((reps[1].1 - (-4.0)).abs() < 1e-9, "mode B");
+        assert!((reps[0].key - (-6.0)).abs() < 1e-9, "lowest-energy rep of mode A");
+        assert!((reps[1].key - (-4.0)).abs() < 1e-9, "mode B");
         // 代表 A は 0.5Å 側（低エネルギー）であること。
-        let p0 = lig.scored_positions(&reps[0].0);
+        let p0 = lig.scored_positions(&reps[0].conf);
         assert!((p0[0].x - 0.5).abs() < 1e-9);
+        // 統計: モード A は 2 候補・2 run、モード B は 1 候補・1 run。
+        assert_eq!((reps[0].size, reps[0].runs), (2, 2), "A の畳み込み数と寄与 run");
+        assert_eq!((reps[1].size, reps[1].runs), (1, 1), "B の畳み込み数と寄与 run");
     }
 
     #[test]
-    fn cluster_poses_respects_cap() {
+    fn cluster_merge_respects_cap() {
         let mol = pdbqt::parse_str(LIG).unwrap();
         let lig = LigandModel::new(&mol);
         let id = Conformation::identity(lig.n_torsions());
         // 5 個の十分離れたモード、cap=3 → 3 個（最低エネルギー側）。
-        let cands: Vec<(Conformation, f64)> = (0..5)
-            .map(|i| (translated(&id, 10.0 * i as f64), -(i as f64)))
+        let cands: Vec<(Conformation, f64, usize)> = (0..5)
+            .map(|i| (translated(&id, 10.0 * i as f64), -(i as f64), 0usize))
             .collect();
-        let reps = cluster_poses(&lig, cands, 2.0, 3);
+        let reps = cluster_merge(&lig, cands, 2.0, 3);
         assert_eq!(reps.len(), 3);
+    }
+
+    /// **代表の枠が尽きた後も帰属は数える。** 打ち切りで大きさを取りこぼさないこと。
+    #[test]
+    fn cluster_merge_counts_members_after_cap() {
+        let mol = pdbqt::parse_str(LIG).unwrap();
+        let lig = LigandModel::new(&mol);
+        let id = Conformation::identity(lig.n_torsions());
+        // cap=1。原点クラスタに 3 件（うち 2 件は cap 到達後に来る）＋ 10Å 離れた 1 件。
+        let cands = vec![
+            (id.clone(), -9.0, 0usize),          // 代表になる
+            (translated(&id, 10.0), -8.0, 1usize), // cap 到達後。新代表にはならない
+            (translated(&id, 0.3), -7.0, 2usize),  // 原点クラスタに帰属
+            (translated(&id, 0.6), -6.0, 2usize),  // 同じ run なので runs は増えない
+        ];
+        let reps = cluster_merge(&lig, cands, 2.0, 1);
+        assert_eq!(reps.len(), 1, "代表は cap=1 件");
+        assert_eq!(reps[0].size, 3, "原点クラスタに 3 件帰属（10Å 側は別クラスタなので除く）");
+        assert_eq!(reps[0].runs, 2, "寄与 run は run0 と run2 の 2 本（run2 の重複は数えない）");
     }
 
     /// run 内のプールの閾値 `min_rmsd` は run 間のマージの `cluster_rmsd` と別の既定値を持つ。
@@ -1414,6 +1604,74 @@ TORSDOF 0
         let p = SearchParams::default();
         assert_eq!(p.min_rmsd, 1.0);
         assert_eq!(p.cluster_rmsd, 2.0);
+    }
+
+    /// `Ranking` のキーは `PoseFeatures` だけから決まる。新しい手法を足すときに
+    /// 既存の手法の順序が変わらないことを押さえる。
+    #[test]
+    fn ranking_keys_use_only_features() {
+        // 探索時キーは良いが厳密値は悪い候補 a と、その逆の候補 b。
+        let a = PoseFeatures {
+            search_key: -10.0, exact_inter: -8.0, exact_intra: 1.0, objective: -7.0,
+            cluster_size: 5, n_runs_hit: 2,
+        };
+        let b = PoseFeatures {
+            search_key: -9.0, exact_inter: -9.5, exact_intra: 0.0, objective: -9.5,
+            cluster_size: 50, n_runs_hit: 20,
+        };
+        let rk = RankKey::Inter;
+        // Vina: 探索時キーで a が上位
+        assert!(Ranking::Vina.keys(&a, rk).cmp_asc(&Ranking::Vina.keys(&b, rk)).is_lt());
+        // Polish: 厳密 inter で b が上位
+        assert!(Ranking::Polish.keys(&b, rk).cmp_asc(&Ranking::Polish.keys(&a, rk)).is_lt());
+    }
+
+    /// 代表選抜キーと最終順位の主キーの関係。エネルギー系では一致する。
+    /// 畳み込み後にしか決まらない量（クラスタの大きさなど）を足すときは、代表選抜を
+    /// エネルギーに固定したまま `keys` だけ差し替えられるように分けてある。
+    #[test]
+    fn cluster_key_matches_primary_key_for_energy_rankings() {
+        let f = PoseFeatures {
+            search_key: -10.0, exact_inter: -8.0, exact_intra: 1.0, objective: -7.0,
+            cluster_size: 5, n_runs_hit: 2,
+        };
+        let rk = RankKey::Inter;
+        assert_eq!(Ranking::Vina.cluster_key(&f, rk), f.search_key);
+        assert_eq!(Ranking::Vina.keys(&f, rk).0, f.search_key);
+        assert_eq!(Ranking::Polish.cluster_key(&f, rk), f.exact_inter);
+        assert_eq!(Ranking::Polish.keys(&f, rk).0, f.exact_inter);
+    }
+
+    /// 現在の手法はどちらもエネルギーだけで決めるので、クラスタ統計は順位の根拠にならない。
+    /// 大きさを使う手法を足したら、この判定を true にして出力にも載せる。
+    #[test]
+    fn energy_rankings_do_not_use_cluster_stats() {
+        assert!(!Ranking::Vina.uses_cluster_stats());
+        assert!(!Ranking::Polish.uses_cluster_stats());
+    }
+
+    /// `rank_key` は `Polish` のときだけ効く。
+    #[test]
+    fn rank_key_only_affects_polish_ranking() {
+        let f = PoseFeatures {
+            search_key: -10.0, exact_inter: -8.0, exact_intra: 2.0, objective: -5.0,
+            cluster_size: 1, n_runs_hit: 1,
+        };
+        assert_eq!(Ranking::Polish.keys(&f, RankKey::Inter).0, -8.0);
+        assert_eq!(Ranking::Polish.keys(&f, RankKey::InterIntra).0, -6.0);
+        assert_eq!(Ranking::Polish.keys(&f, RankKey::Objective).0, -5.0);
+        // Vina は rank_key に依らない
+        for rk in [RankKey::Inter, RankKey::InterIntra, RankKey::Objective] {
+            assert_eq!(Ranking::Vina.keys(&f, rk).0, -10.0);
+        }
+    }
+
+    /// 主キーが同点なら副キーで決まる。
+    #[test]
+    fn pose_key_breaks_ties_with_secondary() {
+        let a = PoseKey(-5.0, -9.0);
+        let b = PoseKey(-5.0, -8.0);
+        assert!(a.cmp_asc(&b).is_lt(), "同点なら副キーの小さい方が上位");
     }
 
     /// 最終候補の選び方の既定は Vina 互換（探索時キーを保つ）。

@@ -140,6 +140,7 @@ Steps per run                  : 1375 (auto)
 Seed                           : 42
 Intra 1-4 scale                : 0.000 (9 pairs, 7 1-4 pairs)
 Mode defaults applied          : n_runs = 1, n_pool_modes = 40
+Pose ranking                   : vina (search-time key; polish refines coords only; default)
 Mode ranking key               : intermolecular (Vina affinity basis; default)
 Intra 1-5 scale                : 1.000  (8 pairs)
 Intra 1-4 repulsion scale      : 0.000
@@ -477,6 +478,40 @@ AutoDock Vina は `poses.sort()` を**再スコアの前**の `e` で行い、�
 
 `polish` の設計意図は「intra 歪みの大きい near-native を低歪み decoy に負けて捨てない」こと
 だった。切り分け用に残している。
+
+**指定方法**: config の `[run] ranking`、または CLI `--ranking <vina|polish>`（config より優先）。
+`dock` と `screen` の両方にある。実効値は起動時に出る。
+
+```
+Pose ranking                   : vina (search-time key; polish refines coords only; default)   # dock
+Pose ranking (seed)            : vina (search-time key; polish refines coords only; default)   # screen
+```
+
+`screen` では **seed のポーズ選択にだけ効く**。子分子は seed のコアを剛体で重ね合わせ
+（Phase 2）、R 基の torsion だけ局所最適化する（Phase 3）経路で、run 間マージ・polish・
+最終クラスタを通らないため、最終候補の選択そのものが発生しない。
+
+#### 出力ポーズのスコア（REMARK）
+
+`dock` の出力 PDBQT は各 MODEL にスコアを書く。これが無いと保存したポーズから順位の
+根拠を復元できず、再解析のたびに全モードを再採点することになる。
+
+```
+MODEL 1
+REMARK VINA RESULT:     -6.785    -6.785    -6.785
+REMARK IST AFFINITY: -6.7854 kcal/mol
+REMARK IST INTER: -7.1821  INTRA: 0.1359  OBJECTIVE: -7.0462 kcal/mol
+REMARK IST SEARCH_KEY: -6.7266 kcal/mol
+REMARK IST RANKING: vina
+```
+
+（上の `dock` の出力例と同じ系・同じ seed の実測値。`AFFINITY` / `INTER` / `INTRA` は
+モード 1 の行と一致する。）
+
+1 行目は **AutoDock Vina 互換**（`REMARK VINA RESULT: affinity lb ub`）で、既存の解析
+ツールがそのまま読める。下限/上限の推定を持たないので affinity を 3 つ並べる。
+`SEARCH_KEY` は探索時の順位キー（`ranking = "vina"` が使う値）。`--native` 指定時は
+`REMARK IST RMSD_TO_NATIVE` も付く。
 
 #### `tpe` モード（TPE=Tree-structured Parzen Estimator）
 `--search tpe` / `search = "tpe"` で選択。TPEvina-2.0（PSOVina 派生）の TPE を移植したもの。各次元を

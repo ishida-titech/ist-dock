@@ -15,7 +15,7 @@ use ist_core::scoring::{self, intermolecular_terms};
 use ist_dock::energy::Scorer;
 use ist_dock::ligand::LigandModel;
 use ist_dock::screen::{ranking_tsv, screen, ScreenParams};
-use ist_dock::search::{auto_n_steps_for, dock, SearchKind, SearchParams};
+use ist_dock::search::{auto_n_steps_for, dock, RankingKeys, SearchKind, SearchParams};
 use ist_io::{config, library, pdbqt};
 
 #[derive(Parser)]
@@ -125,6 +125,10 @@ enum Command {
         /// Search algorithm: tpe (default) | drift | drift_qvina2 | qvina2 | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
+        /// How the seed's final pose is chosen: vina (default) | polish. Same as `dock --ranking`;
+        /// affects the seed docking only (children are placed by core overlay, not re-ranked).
+        #[arg(long, value_parser = parse_ranking)]
+        ranking: Option<config::Ranking>,
     },
     /// Convert a TOML-manifest + PDBQT cluster library into a single memmap binary for fast loading.
     #[command(about = "Pack a cluster library into a memmap binary  [args: <MANIFEST.toml> <OUT.bin>]")]
@@ -186,7 +190,18 @@ fn main() -> Result<()> {
             top,
             pin_threads,
             search,
-        } => cmd_screen(&receptor, &library, &config, out.as_deref(), poses_out.as_deref(), top, pin_threads, search),
+            ranking,
+        } => cmd_screen(
+            &receptor,
+            &library,
+            &config,
+            out.as_deref(),
+            poses_out.as_deref(),
+            top,
+            pin_threads,
+            search,
+            ranking,
+        ),
         Command::Pack { manifest, out } => cmd_pack(&manifest, &out),
     }
 }
@@ -275,6 +290,22 @@ const TPE_RIGID_LOCAL_CHAIN: usize = 8;
 const TPE_SKIP_TORSDOF: usize = 7;
 const TPE_RIGID_STEP_SCALE: f64 = 0.7;
 const TPE_RIGID_STEP_PER_TORS: f64 = 0.05;
+
+/// バナーに出す `ranking` の説明。dock と screen で同じ文字列を使う。
+fn ranking_banner(r: config::Ranking) -> &'static str {
+    match r {
+        config::Ranking::Vina => "vina (search-time key; polish refines coords only; default)",
+        config::Ranking::Polish => "polish (re-ranked by exact energy after polish)",
+    }
+}
+
+/// `ranking` を出力の REMARK に書く短い名前にする。
+fn ranking_tag(r: config::Ranking) -> &'static str {
+    match r {
+        config::Ranking::Vina => "vina",
+        config::Ranking::Polish => "polish",
+    }
+}
 
 /// `--ranking` の値を解釈する。config の `ranking` と同じ別名を受ける。
 fn parse_ranking(s: &str) -> Result<config::Ranking, String> {
@@ -510,6 +541,7 @@ fn cmd_screen(
     top: usize,
     pin_threads: bool,
     search: Option<config::SearchMode>,
+    ranking: Option<config::Ranking>,
 ) -> Result<()> {
     setup_thread_pinning(pin_threads);
     let rec = pdbqt::parse_file(receptor)
@@ -535,7 +567,7 @@ fn cmd_screen(
     let params = ScreenParams {
         center,
         size,
-        search: build_search_params(&cfg.run, center, size, mode, None, use_grid, None),
+        search: build_search_params(&cfg.run, center, size, mode, None, use_grid, ranking),
         prune_threshold: cfg.screen.prune_threshold,
         local_iters: cfg.screen.local_iters,
         use_grid,
@@ -556,6 +588,9 @@ fn cmd_screen(
     println!("Library  : {}  ({lib_fmt})", file_base(library_path));
     println!();
     println!("{:<30} : {}", "Search mode", search_mode_label(params.search.kind));
+    // seed のポーズ選択規約。**既定でも必ず出す。** ログだけで測定条件を判別できるようにする。
+    // 子分子は core 重ね合わせ＋局所最適化で、最終候補の選択段を通らないので影響しない。
+    println!("{:<30} : {}", "Pose ranking (seed)", ranking_banner(params.search.ranking));
     println!("{:<30} : {:?}", "Scoring backend", cfg.run.scoring);
     println!("{:<30} : {:.3}, {:.3}, {:.3}", "Search box center (x,y,z)", c[0], c[1], c[2]);
     println!("{:<30} : {:.3}, {:.3}, {:.3}", "Search box size (x,y,z)", sz[0], sz[1], sz[2]);
@@ -783,14 +818,7 @@ fn cmd_dock(
         );
     }
     // 最終候補の選び方。**既定でも必ず出す。** ログだけで判別できるようにする。
-    println!(
-        "{:<30} : {}",
-        "Ranking",
-        match params.ranking {
-            config::Ranking::Vina => "vina (search-time key; polish refines coords only; default)",
-            config::Ranking::Polish => "polish (re-ranked by exact energy after polish)",
-        }
-    );
+    println!("{:<30} : {}", "Pose ranking", ranking_banner(params.ranking));
     // 順位キー。**既定でも必ず出す。**
     println!(
         "{:<30} : {}",
@@ -886,7 +914,20 @@ fn cmd_dock(
         let start = ist_dock::ligand::Conformation::identity(lig.n_torsions());
         let free = ist_dock::optimizer::all_dofs(start.dim());
         let r = ist_dock::optimizer::minimize_free_fd(start, &objective, 200, &free);
-        (vec![ist_dock::search::DockResult { conf: r.conf, energy: r.energy }], 0u64)
+        // --local-only は探索しないので特徴量は 1 件のクラスタ扱い（大きさ 1 / run 1）。
+        let atoms = lig.scored_atoms(&r.conf);
+        let features = ist_dock::search::PoseFeatures {
+            search_key: r.energy,
+            exact_inter: scorer.intermolecular(&atoms),
+            exact_intra: lig.intramolecular(&atoms, f64::INFINITY),
+            objective: r.energy,
+            cluster_size: 1,
+            n_runs_hit: 1,
+        };
+        (
+            vec![ist_dock::search::DockResult { conf: r.conf, energy: r.energy, features }],
+            0u64,
+        )
     } else {
         dock(&lig, &scorer, &params)
     };
@@ -903,10 +944,48 @@ fn cmd_dock(
     let affinity = scoring::apply_torsion_correction(e_inter, num_tors);
 
     // マルチモデル PDBQT 出力（Vina 流）: 各モードを MODEL/ENDMDL で包む。
+    // **各モードにスコアの REMARK を付ける。** これが無いと保存したポーズから順位の根拠を
+    // 復元できず、再解析のたびに全モードを再採点する必要が出る（AutoDock Vina は
+    // `REMARK VINA RESULT` を持つ）。書式は Vina 互換の 1 行＋ ist-dock 独自の内訳。
     let mut out_text = String::new();
     for (i, m) in modes.iter().enumerate() {
         let pose = pdbqt::write_pose(&lig_text, &lig.world_coords(&m.conf))?;
+        let f = &m.features;
+        let aff = scoring::apply_torsion_correction(f.exact_inter, num_tors);
         out_text.push_str(&format!("MODEL {}\n", i + 1));
+        // 1 行目は Vina 互換（affinity, lower bound, upper bound）。ist-dock は
+        // 下限/上限の推定を持たないので affinity を 3 つ並べる（Vina も --no_refine では同値）。
+        out_text.push_str(&format!(
+            "REMARK VINA RESULT:   {:8.3}  {:8.3}  {:8.3}\n",
+            aff, aff, aff
+        ));
+        out_text.push_str(&format!(
+            "REMARK IST AFFINITY: {:.4} kcal/mol\n",
+            aff
+        ));
+        out_text.push_str(&format!(
+            "REMARK IST INTER: {:.4}  INTRA: {:.4}  OBJECTIVE: {:.4} kcal/mol\n",
+            f.exact_inter, f.exact_intra, f.objective
+        ));
+        out_text.push_str(&format!(
+            "REMARK IST SEARCH_KEY: {:.4} kcal/mol\n",
+            f.search_key
+        ));
+        // クラスタの統計は、順位にそれを使う ranking のときだけ書く
+        // （vina / polish はエネルギーだけで決めるので根拠にならない）。
+        if params.ranking.uses_cluster_stats() {
+            out_text.push_str(&format!(
+                "REMARK IST CLUSTER_SIZE: {}  RUN_HITS: {}\n",
+                f.cluster_size, f.n_runs_hit
+            ));
+        }
+        out_text.push_str(&format!("REMARK IST RANKING: {}\n", ranking_tag(params.ranking)));
+        if let Some(nat) = &native_ref {
+            out_text.push_str(&format!(
+                "REMARK IST RMSD_TO_NATIVE: {:.3} A\n",
+                geometry::rmsd(&lig.scored_positions(&m.conf), nat)
+            ));
+        }
         out_text.push_str(&pose);
         out_text.push_str("ENDMDL\n");
     }

@@ -104,6 +104,9 @@ pub struct BoxConfig {
 /// 自前の 1 位と食い違う割合）: ist-dock（`Polish` 相当）1.2% (1/84)、AutoDock Vina
 /// 10.6% (9/85)、GWOvina 17.6% (15/85)。ist-dock だけが厳密 argmax に張り付いており、
 /// 争点となった複合体では Vina/GWOvina も同一ポーズを生成しながら 2〜6 位に置いていた。
+/// 新しい手法を足すときは **(1)** ここにバリアントを 1 つ、**(2)** `ist_dock::search::PoseFeatures`
+/// に足りない特徴量があればそれを、**(3)** `Ranking::keys` に式を書く——の 3 箇所で済む。
+/// エネルギー以外の観点（クラスタの大きさ、寄与した run 数など）も同じ枠で扱える。
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Ranking {
@@ -112,6 +115,7 @@ pub enum Ranking {
     #[serde(alias = "search", alias = "search_time", alias = "pre_polish")]
     Vina,
     /// polish 後の厳密エネルギーで順位を付け直す（2026-11-28 より前の挙動）。
+    /// `rank_key` はこの選択のときだけ効く。
     #[serde(alias = "post_polish", alias = "exact", alias = "rank_after_polish")]
     Polish,
 }
@@ -828,6 +832,7 @@ mod tests {
             let cfg: RunConfig = toml::from_str(&format!("{base}\"{t}\"\n")).unwrap();
             assert_eq!(cfg.run.ranking, Ranking::Polish, "{t}");
         }
+
     }
 
     /// モード別既定は `[run]` の未指定キーにだけ入り、明示値は常に優先される。
