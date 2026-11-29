@@ -199,7 +199,7 @@ impl Default for SearchParams {
             cluster_rmsd: 2.0,
             // AutoDock Vina の min_rmsd と同じ既定。run 内のプールは run 間のマージより細かく刻む。
             min_rmsd: 1.0,
-            ranking: Ranking::Vina,
+            ranking: Ranking::Polish,
             rank_key: RankKey::Inter,
             // AutoDock Vina の --num_modes と同じ既定。
             n_output_modes: 9,
@@ -285,29 +285,41 @@ pub trait RankingKeys {
     /// 出力の REMARK に統計を書くかの判定に使う。エネルギーだけで決める手法では
     /// 順位の根拠にならないので書かない。大きさを使う手法を足したら `true` を返す。
     fn uses_cluster_stats(&self) -> bool;
+    /// **run 間マージの前に polish するか**。`true` なら候補すべてを厳密面（cap 無し）で
+    /// 精密化してから畳み込む（AutoDock Vina の規約）。`false` なら畳み込んだ代表だけを
+    /// polish する（既定、polish 回数が `polish_modes` 件に収まる）。
+    fn polishes_before_merge(&self) -> bool;
 }
 
 impl RankingKeys for Ranking {
     fn keys(&self, f: &PoseFeatures, rank_key: RankKey) -> PoseKey {
         match self {
-            // 探索時キーで決める。同点なら厳密 inter。
-            Ranking::Vina => PoseKey(f.search_key, f.exact_inter),
             // polish 後の厳密値で決める。同点なら探索時キー。
             Ranking::Polish => PoseKey(polish_key(f, rank_key), f.search_key),
+            // Vina の sort キーそのもの（polish 後の厳密 inter + intra）。同点なら厳密 inter。
+            // `rank_key` は見ない（Vina の規約が inter+intra に固定だから）。
+            Ranking::Vina => PoseKey(f.exact_inter + f.exact_intra, f.exact_inter),
         }
     }
 
     fn cluster_key(&self, f: &PoseFeatures, rank_key: RankKey) -> f64 {
         match self {
-            Ranking::Vina => f.search_key,
             Ranking::Polish => polish_key(f, rank_key),
+            Ranking::Vina => f.exact_inter + f.exact_intra,
         }
     }
 
     fn uses_cluster_stats(&self) -> bool {
         match self {
             // どちらもエネルギーだけで決めるので、統計は順位の根拠にならない。
-            Ranking::Vina | Ranking::Polish => false,
+            Ranking::Polish | Ranking::Vina => false,
+        }
+    }
+
+    fn polishes_before_merge(&self) -> bool {
+        match self {
+            Ranking::Polish => false,
+            Ranking::Vina => true,
         }
     }
 }
@@ -540,7 +552,6 @@ pub fn dock_constrained(
         })
         .collect();
     let polish_cap = params.polish_modes;
-    let reps = cluster_merge(lig, all, params.cluster_rmsd, polish_cap);
 
     // 各代表を **厳密 f64 表面**で厚く精密化（grid/f32 の平滑化ズレを補正）。**最適化目標は full objective
     // (inter+intra)**（ポーズを物理的に妥当に保つ, Vina と同一）。順位付けは `params.ranking` が決める。
@@ -549,6 +560,20 @@ pub fn dock_constrained(
     let exact_value_grad = |c: &Conformation, g: &mut Vec<f64>| {
         eval_value_grad(lig, scorer, &mut polish_scratch.borrow_mut(), c, true, f64::INFINITY, g)
     };
+    // `polishes_before_merge()` が真なら**畳み込みの前に**全候補を polish する（Vina の規約。
+    // 重複排除と順位をどちらも cap 無し最適化後の座標で決める）。偽なら従来どおり
+    // 先に畳み込み、代表だけを polish する（polish 回数が `polish_modes` に収まる）。
+    let reps: Vec<ClusterRep> = if params.ranking.polishes_before_merge() {
+        // 畳み込まずに全候補を代表として渡す。畳み込みは polish 後の `select_modes` が
+        // `cluster_rmsd` で行う。`polish_modes` の上限はここでは効かない
+        // （polish 費用を抑えるための上限なので、全件 polish する経路では意味を持たない）。
+        all.into_iter()
+            .map(|(conf, key, _run)| ClusterRep { conf, key, size: 1, runs: 1 })
+            .collect()
+    } else {
+        cluster_merge(lig, all, params.cluster_rmsd, polish_cap)
+    };
+
     // polish 後に特徴量を全部そろえる。どの `ranking` でも同じ特徴量から選ぶので、
     // 手法を足しても探索側には手を入れずに済む。
     let polished: Vec<(Conformation, PoseFeatures)> = reps
@@ -1539,6 +1564,36 @@ TORSDOF 0
         c
     }
 
+    /// `polishes_before_merge` は `Vina` だけ真。段の順序を決めるのはこの述語
+    /// 1 つなので、手法を足したときに畳み込みの前後を選べることを固定する。
+    #[test]
+    fn only_vina_polishes_before_merge() {
+        assert!(!Ranking::Polish.polishes_before_merge());
+        assert!(Ranking::Vina.polishes_before_merge());
+    }
+
+    /// `Vina` の順位キーは polish 後の厳密 `inter + intra`（Vina の sort キー）。
+    /// `rank_key` には従わない（Vina の規約が inter+intra 固定だから）。
+    #[test]
+    fn vina_ranks_by_exact_inter_plus_intra() {
+        let f = PoseFeatures {
+            search_key: -1.0,
+            exact_inter: -8.0,
+            exact_intra: 0.5,
+            objective: -7.5,
+            cluster_size: 3,
+            n_runs_hit: 2,
+        };
+        for rk in [RankKey::Inter, RankKey::InterIntra, RankKey::Objective] {
+            assert_eq!(
+                Ranking::Vina.keys(&f, rk),
+                PoseKey(-7.5, -8.0),
+                "rank_key に依存しない: {rk:?}"
+            );
+            assert_eq!(Ranking::Vina.cluster_key(&f, rk), -7.5);
+        }
+    }
+
     #[test]
     fn cluster_merge_separates_modes_and_keeps_lowest() {
         let mol = pdbqt::parse_str(LIG).unwrap();
@@ -1610,20 +1665,20 @@ TORSDOF 0
     /// 既存の手法の順序が変わらないことを押さえる。
     #[test]
     fn ranking_keys_use_only_features() {
-        // 探索時キーは良いが厳密値は悪い候補 a と、その逆の候補 b。
+        // 厳密 inter は a が良いが、intra を足すと b が良くなる候補の組。
         let a = PoseFeatures {
-            search_key: -10.0, exact_inter: -8.0, exact_intra: 1.0, objective: -7.0,
+            search_key: -10.0, exact_inter: -9.0, exact_intra: 2.0, objective: -7.0,
             cluster_size: 5, n_runs_hit: 2,
         };
         let b = PoseFeatures {
-            search_key: -9.0, exact_inter: -9.5, exact_intra: 0.0, objective: -9.5,
+            search_key: -9.0, exact_inter: -8.5, exact_intra: 0.0, objective: -8.5,
             cluster_size: 50, n_runs_hit: 20,
         };
         let rk = RankKey::Inter;
-        // Vina: 探索時キーで a が上位
-        assert!(Ranking::Vina.keys(&a, rk).cmp_asc(&Ranking::Vina.keys(&b, rk)).is_lt());
-        // Polish: 厳密 inter で b が上位
-        assert!(Ranking::Polish.keys(&b, rk).cmp_asc(&Ranking::Polish.keys(&a, rk)).is_lt());
+        // Vina: inter + intra（a は -7.0、b は -8.5）で b が上位
+        assert!(Ranking::Vina.keys(&b, rk).cmp_asc(&Ranking::Vina.keys(&a, rk)).is_lt());
+        // Polish: 厳密 inter（rank_key=Inter）で a が上位
+        assert!(Ranking::Polish.keys(&a, rk).cmp_asc(&Ranking::Polish.keys(&b, rk)).is_lt());
     }
 
     /// 代表選抜キーと最終順位の主キーの関係。エネルギー系では一致する。
@@ -1636,8 +1691,8 @@ TORSDOF 0
             cluster_size: 5, n_runs_hit: 2,
         };
         let rk = RankKey::Inter;
-        assert_eq!(Ranking::Vina.cluster_key(&f, rk), f.search_key);
-        assert_eq!(Ranking::Vina.keys(&f, rk).0, f.search_key);
+        assert_eq!(Ranking::Vina.cluster_key(&f, rk), f.exact_inter + f.exact_intra);
+        assert_eq!(Ranking::Vina.keys(&f, rk).0, f.exact_inter + f.exact_intra);
         assert_eq!(Ranking::Polish.cluster_key(&f, rk), f.exact_inter);
         assert_eq!(Ranking::Polish.keys(&f, rk).0, f.exact_inter);
     }
@@ -1660,9 +1715,9 @@ TORSDOF 0
         assert_eq!(Ranking::Polish.keys(&f, RankKey::Inter).0, -8.0);
         assert_eq!(Ranking::Polish.keys(&f, RankKey::InterIntra).0, -6.0);
         assert_eq!(Ranking::Polish.keys(&f, RankKey::Objective).0, -5.0);
-        // Vina は rank_key に依らない
+        // Vina は rank_key に依らず、常に厳密 inter + intra（-8.0 + 2.0）
         for rk in [RankKey::Inter, RankKey::InterIntra, RankKey::Objective] {
-            assert_eq!(Ranking::Vina.keys(&f, rk).0, -10.0);
+            assert_eq!(Ranking::Vina.keys(&f, rk).0, -6.0);
         }
     }
 
@@ -1674,12 +1729,12 @@ TORSDOF 0
         assert!(a.cmp_asc(&b).is_lt(), "同点なら副キーの小さい方が上位");
     }
 
-    /// 最終候補の選び方の既定は Vina 互換（探索時キーを保つ）。
+    /// 最終候補の選び方の既定は `Polish`（畳み込み後に polish し、厳密値で付け直す）。
     /// `rank_key` は `Polish` のときだけ効く。
     #[test]
-    fn ranking_defaults_to_vina_in_search_params() {
+    fn ranking_defaults_to_polish_in_search_params() {
         let p = SearchParams::default();
-        assert_eq!(p.ranking, Ranking::Vina);
+        assert_eq!(p.ranking, Ranking::Polish);
         assert_eq!(p.rank_key, RankKey::Inter);
     }
 

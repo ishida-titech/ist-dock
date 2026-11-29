@@ -110,14 +110,35 @@ pub struct BoxConfig {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Ranking {
-    /// **既定**。探索時のキーで順位を決め、polish は座標の精密化だけに使う（Vina 互換）。
+    /// **既定**。polish 後の厳密エネルギーで順位を付け直す。`rank_key` はこの選択のときだけ効く。
+    ///
+    /// run 間マージ（`cluster_rmsd`）は **polish 前**の探索面座標で行い、生き残った
+    /// `polish_modes` 件だけを polish する。polish 回数が上限で抑えられるので安い。
+    ///
+    /// 既定の根拠（tpe、対称性考慮 RMSD、top-1、McNemar 両側。対 `Vina`）:
+    /// - Astex 85 標的 × 3 seed = 255 run: 74.9% (191/255) 対 72.5% (185/255)、−6 run、p=0.180
+    /// - HOLOGAP tier F = 3,249 run: 22.3% (724/3249) 対 21.7% (706/3249)、−18 run、p=0.151
+    ///
+    /// どちらも `Polish` が上だが**有意ではない**。向きが 2 セットで一致しているため既定に
+    /// 据えているだけで、決着には seed を増やす必要がある。
     #[default]
-    #[serde(alias = "search", alias = "search_time", alias = "pre_polish")]
-    Vina,
-    /// polish 後の厳密エネルギーで順位を付け直す（2026-11-28 より前の挙動）。
-    /// `rank_key` はこの選択のときだけ効く。
-    #[serde(alias = "post_polish", alias = "exact", alias = "rank_after_polish")]
     Polish,
+    /// **AutoDock Vina の規約**。`Polish` との違いは**段の順序**で、順位キーだけでなく
+    /// 「どの座標を畳み込むか」も Vina に合わせる。
+    ///
+    /// Vina は MC で受理したポーズを**保持する直前に** `authentic_v`（cap 無し）で
+    /// 最適化し、その座標に対して重複排除（`min_rmsd`）と並べ替え（`poses.sort()` を
+    /// `e = all_grids + inter_pairs + intra_pairs + lig_intra` で）を行う。
+    /// つまり Vina の畳み込みと順位は**どちらも cap 無し最適化後の座標**で決まる。
+    ///
+    /// そこでこの選択では候補すべてを先に polish し、**polish 後の座標で畳み込む**。
+    /// 順位キーは polish 後の厳密 `inter + intra`（Vina の sort キーと同じ組み合わせ）で、
+    /// `rank_key` は見ない（Vina の規約が inter+intra 固定だから）。
+    ///
+    /// **計算コスト**: polish 回数が `polish_modes` 件から `n_runs × n_pool_modes` 件に増える。
+    /// tpe（1×40）は全体で +6.4%（HOLOGAP tier F で 3.285 → 3.496 CPUh）。
+    /// drift（60×20）は polish 回数が 60 倍になるため未測定。
+    Vina,
 }
 
 /// **最終順位**（出力モードの並べ替え）に使うエネルギー。`search.rs` の polish 後の
@@ -811,28 +832,39 @@ mod tests {
         assert_eq!(cfg.run.n_output_modes, 20);
     }
 
-    /// 最終候補の選び方は `ranking`。既定は `vina`（探索時キーを保つ）。
+    /// 最終候補の選び方は `ranking`。既定は `polish`（polish 後の厳密値で付け直す）。
+    /// Astex 255 run と HOLOGAP tier F 3,249 run の実測で `vina` を上回るため（enum の注記。
+    /// ただし差は有意でない）。
     #[test]
-    fn ranking_defaults_to_vina() {
+    fn ranking_defaults_to_polish() {
         let cfg: RunConfig =
             toml::from_str("[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n").unwrap();
-        assert_eq!(cfg.run.ranking, Ranking::Vina, "既定は Vina 互換");
-        assert_eq!(RunOpts::default().ranking, Ranking::Vina);
+        assert_eq!(cfg.run.ranking, Ranking::Polish, "既定は polish");
+        assert_eq!(RunOpts::default().ranking, Ranking::Polish);
     }
 
-    /// `ranking` の別名表記も受け付ける。
+    /// `ranking` の綴りは `polish` と `vina` の 2 つだけ。**別名は持たない**
+    /// （同じ設定に複数の書き方があると、どれが何を指すか追えなくなる）。
     #[test]
-    fn ranking_accepts_aliases() {
+    fn ranking_accepts_only_two_spellings() {
         let base = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nranking = ";
-        for t in ["vina", "search", "search_time", "pre_polish"] {
+        for (t, want) in [("polish", Ranking::Polish), ("vina", Ranking::Vina)] {
             let cfg: RunConfig = toml::from_str(&format!("{base}\"{t}\"\n")).unwrap();
-            assert_eq!(cfg.run.ranking, Ranking::Vina, "{t}");
+            assert_eq!(cfg.run.ranking, want, "{t}");
         }
-        for t in ["polish", "post_polish", "exact", "rank_after_polish"] {
-            let cfg: RunConfig = toml::from_str(&format!("{base}\"{t}\"\n")).unwrap();
-            assert_eq!(cfg.run.ranking, Ranking::Polish, "{t}");
-        }
+    }
 
+    /// 過去に使った綴りは**どれも受け付けない**。とくに `search` 系は削除した手法
+    /// （探索時キーで順位を決める旧 `vina`）を指していたので、黙って今の `vina` に
+    /// 読み替えると当時の設定が別の挙動で走ってしまう。
+    #[test]
+    fn ranking_rejects_former_aliases() {
+        let base = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nranking = ";
+        for t in ["search", "search_time", "pre_polish", "vina_refine", "vina_exact",
+                  "authentic", "refine", "post_polish", "exact", "rank_after_polish"] {
+            let r: Result<RunConfig, _> = toml::from_str(&format!("{base}\"{t}\"\n"));
+            assert!(r.is_err(), "'{t}' は撥ねるべき");
+        }
     }
 
     /// モード別既定は `[run]` の未指定キーにだけ入り、明示値は常に優先される。

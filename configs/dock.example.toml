@@ -33,7 +33,7 @@ hunt_cap = 10.0      # 探索中の正エネルギー上限（Vina curl, 激突�
 #                           #   （Vina の num_saved_mins 相当。Vina の CLI 既定は 9）
 # polish_modes = 20         # run 間マージで残す代表モード数（= 厳密 f64 で精密化する件数。Vina の CLI 既定は 9）
 # n_output_modes = 9        # 最終出力する最大モード数（Vina の --num_modes と同じ既定）
-# ranking = "vina"          # 最終候補の選び方。vina（既定、探索時キーを保つ＝Vina 互換）/ polish（polish 後の厳密値で付け直す）
+# ranking = "polish"        # 最終候補の選び方。polish（既定、畳み込み後に生き残りを polish し厳密値で付け直す）/ vina（全候補を polish してから畳み込み、厳密 inter+intra で並べる＝AutoDock Vina の規約）。--search vina とは無関係
 # rank_key = "inter"        # ranking="polish" のときの順位キー。inter（既定）/ inter_intra / objective
 # cluster_rmsd = 2.0        # run 間のマージと最終出力のクラスタリング閾値（Å）
 # min_rmsd = 1.0            # run 内のプールでポーズを区別する閾値（Å）。Vina の min_rmsd と同じ

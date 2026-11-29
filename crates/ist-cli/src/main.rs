@@ -85,9 +85,11 @@ enum Command {
         /// Search algorithm: tpe (default) | drift | drift_qvina2 | qvina2 | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
-        /// How the final pose is chosen: vina (default) keeps the search-time ranking and uses the
-        /// final polish only to refine coordinates (AutoDock Vina's convention); polish re-ranks by
-        /// the exact energy after polishing. Overrides the config `ranking`.
+        /// How the final pose is chosen: polish (default) clusters the merge candidates first and
+        /// polishes only the survivors, then re-ranks by the exact energy; vina polishes every
+        /// candidate first, then clusters and ranks by the exact inter+intra (AutoDock Vina's
+        /// convention; polishes n_runs x n_pool_modes poses). Unrelated to --search vina.
+        /// Overrides the config `ranking`.
         #[arg(long, value_parser = parse_ranking)]
         ranking: Option<config::Ranking>,
         /// RNG seed override for reproducible runs (default: config seed). Vary it to sweep seeds when benchmarking.
@@ -125,8 +127,12 @@ enum Command {
         /// Search algorithm: tpe (default) | drift | drift_qvina2 | qvina2 | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
-        /// How the seed's final pose is chosen: vina (default) | polish. Same as `dock --ranking`;
-        /// affects the seed docking only (children are placed by core overlay, not re-ranked).
+        /// How the seed's final pose is chosen: polish (default) clusters the merge candidates
+        /// first and polishes only the survivors, then re-ranks by the exact energy; vina polishes
+        /// every candidate first, then clusters and ranks by the exact inter+intra (AutoDock Vina's
+        /// convention; polishes n_runs x n_pool_modes poses). Unrelated to --search vina. Affects
+        /// the seed docking only (children are placed by core overlay, not re-ranked). Overrides
+        /// the config `ranking`.
         #[arg(long, value_parser = parse_ranking)]
         ranking: Option<config::Ranking>,
     },
@@ -294,30 +300,44 @@ const TPE_RIGID_STEP_PER_TORS: f64 = 0.05;
 /// バナーに出す `ranking` の説明。dock と screen で同じ文字列を使う。
 fn ranking_banner(r: config::Ranking) -> &'static str {
     match r {
-        config::Ranking::Vina => "vina (search-time key; polish refines coords only; default)",
-        config::Ranking::Polish => "polish (re-ranked by exact energy after polish)",
+        config::Ranking::Polish => "polish (cluster first, polish survivors, re-rank; default)",
+        config::Ranking::Vina => {
+            "vina (polish all candidates first, then cluster/rank by exact inter+intra)"
+        }
     }
 }
 
 /// `ranking` を出力の REMARK に書く短い名前にする。
 fn ranking_tag(r: config::Ranking) -> &'static str {
     match r {
-        config::Ranking::Vina => "vina",
         config::Ranking::Polish => "polish",
+        config::Ranking::Vina => "vina",
     }
 }
 
-/// `--ranking` の値を解釈する。config の `ranking` と同じ別名を受ける。
+/// `--ranking` の値を解釈する。綴りは `polish` と `vina` の 2 つだけで**別名は無い**。
+/// 過去に使った綴りは撥ねるが、取り違えを防ぐため「改名した」と「削除した」を区別して返す。
 fn parse_ranking(s: &str) -> Result<config::Ranking, String> {
     match s.to_ascii_lowercase().as_str() {
-        "vina" | "search" | "search_time" | "search-time" | "pre_polish" | "pre-polish" => {
-            Ok(config::Ranking::Vina)
-        }
-        "polish" | "post_polish" | "post-polish" | "exact" | "rank_after_polish" => {
-            Ok(config::Ranking::Polish)
-        }
+        "polish" => Ok(config::Ranking::Polish),
+        "vina" => Ok(config::Ranking::Vina),
+        // 2026-11-28 まで `vina` は「探索時キーで順位を決める」別の手法を指していた。
+        // その手法は実測で劣ったため削除した。別名だった語を黙って今の `vina` に
+        // 読み替えると、当時の設定が別の挙動で走るので、明示的に撥ねる。
+        "search" | "search_time" | "search-time" | "pre_polish" | "pre-polish" => Err(format!(
+            "ranking '{s}' was removed (it ranked by the search-time key, which measured worse); \
+             use 'polish' (default) or 'vina'"
+        )),
+        // 今の `vina` の実装中の呼び名。綴りを 1 つに絞るため落とした。
+        "vina_refine" | "vina-refine" | "vina_exact" | "authentic" | "refine" => Err(format!(
+            "ranking '{s}' was renamed to 'vina'"
+        )),
+        // `polish` の別名だった綴り。意味は変わっていないが、綴りを 1 つに絞った。
+        "post_polish" | "post-polish" | "exact" | "rank_after_polish" => Err(format!(
+            "ranking '{s}' was renamed to 'polish'"
+        )),
         other => Err(format!(
-            "unknown ranking '{other}' (expected 'vina' or 'polish')"
+            "unknown ranking '{other}' (expected 'polish' or 'vina')"
         )),
     }
 }

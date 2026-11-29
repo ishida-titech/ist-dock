@@ -4,7 +4,7 @@
 
 IST-Dock uses only geometry and physicochemical calculation (an AutoDock Vina–compatible scoring function) — no machine-learning model. Its scores match `vina --score_only` to within `<1e-2`, and every run is **bit-for-bit reproducible** for a given seed.
 
-> Status: research software, `v1.0.1`. The detailed manual (`MANUAL.md`) is written in Japanese.
+> Status: research software, `v1.0.2`. The detailed manual (`MANUAL.md`) is written in Japanese.
 
 ---
 
@@ -26,7 +26,7 @@ IST-Dock uses only geometry and physicochemical calculation (an AutoDock Vina–
 
 `tpe` matches AutoDock Vina on top-1 within 5 runs (McNemar p=0.40) at 1/15.3 the CPU
 cost. RMSD is symmetry-aware in-place heavy-atom RMSD; `sampling` is the best RMSD among
-the retained poses. One thread per run, `v1.0.1`. Details in `MANUAL.md` §3.
+the retained poses. One thread per run, `v1.0.2`. Details in `MANUAL.md` §3.
 
 ---
 
@@ -120,12 +120,15 @@ See `MANUAL.md` §3 for the three retention caps and the measurements behind eac
 
 ### Final-pose selection (`--ranking`)
 
-`--ranking vina` *(default)* keeps the search-time ranking and uses the final polish only to
-refine coordinates — AutoDock Vina's convention. `--ranking polish` re-ranks by the exact
-energy after polishing, which follows the scoring function's global minimum faithfully and
-therefore also picks up deep false minima. Available on both `dock` and `screen` (in `screen`
-it affects the seed docking only). Each output MODEL carries its scores as `REMARK` lines,
-including a Vina-compatible `REMARK VINA RESULT`. `MANUAL.md` §3 has the measurement.
+`--ranking polish` *(default)* clusters the merge candidates, polishes the survivors, and
+re-ranks by the exact energy. `--ranking vina` polishes every candidate first and then clusters
+and ranks by the exact inter + intra — AutoDock Vina's convention, where dedup and ordering both
+happen on cap-free-minimised coordinates. On tpe, `polish` leads top-1 by 6 runs on Astex
+(255 runs, p=0.180) and 18 runs on HOLOGAP tier F (3,249 runs, p=0.151); neither is significant,
+so pick `vina` when Vina compatibility matters. `vina` polishes `n_runs x n_pool_modes` poses
+(+6.4% CPU on tpe). Unrelated to `--search vina`. Available on both `dock` and `screen` (in
+`screen` it affects the seed docking only). Each output MODEL carries its scores as `REMARK`
+lines, including a Vina-compatible `REMARK VINA RESULT`. `MANUAL.md` §3 has the details.
 
 Inputs and outputs are AutoDock PDBQT; prepare receptors/ligands with the usual tools (e.g. Meeko / AutoDockTools). Parallelism is controlled by `RAYON_NUM_THREADS`.
 

@@ -26,7 +26,7 @@ MODE_MARK = "モード別"
 EXPECT = {
     "n_runs": "",            # None（モード別。resolve_n_runs で解決）
     "scoring": "grid",       # Scoring::default()
-    "ranking": "vina",       # Ranking::default()
+    "ranking": "polish",     # Ranking::default()
     "search": "tpe",         # SearchMode::default()
     "rank_key": "inter",     # None → resolve_rank_key() が Inter
     "temp_init": "",         # 表の 1 行が temp_init/temp_final を兼ねる

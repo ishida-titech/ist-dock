@@ -65,7 +65,7 @@ x86-64・厳密 f64・決定論的。有効化した `.cargo/config.toml` は gi
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.0.1 (git 6967b17)
+# IST-Dock  v1.0.2 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -123,45 +123,45 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.0.1 (git 6967b17)
+# IST-Dock  v1.0.2 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
-Receptor : receptor.pdbqt  (7895 atoms scored)
-Ligand   : ligand.pdbqt  (11 atoms scored)
+Receptor : receptor.pdbqt  (1920 atoms scored)
+Ligand   : ligand.pdbqt  (18 atoms scored)
 
 Search mode                    : TPE
 Scoring backend                : Grid
-Search box center (x,y,z)      : 47.851, 51.621, 8.550
-Search box size (x,y,z)        : 14.650, 14.650, 14.650
-Receptor atoms in box          : 970
-Ligand torsional DOF (TORSDOF) : 1
-Torsions in search space       : 1 searched, 0 skipped (move no scored atom)
+Search box center (x,y,z)      : 68.316, 35.111, 19.715
+Search box size (x,y,z)        : 16.500, 14.250, 12.750
+Receptor atoms in box          : 1047
+Ligand torsional DOF (TORSDOF) : 5
+Torsions in search space       : 2 searched, 3 skipped (move no scored atom)
 Runs                           : 1
-Steps per run                  : 1375 (auto)
+Steps per run                  : 1554 (auto)
 Seed                           : 42
-Intra 1-4 scale                : 0.000 (9 pairs, 7 1-4 pairs)
+Intra 1-4 scale                : 0.000 (49 pairs, 22 1-4 pairs)
 Mode defaults applied          : n_runs = 1, n_pool_modes = 40
-Pose ranking                   : vina (search-time key; polish refines coords only; default)
+Pose ranking                   : polish (cluster first, polish survivors, re-rank; default)
 Mode ranking key               : intermolecular (Vina affinity basis; default)
-Intra 1-5 scale                : 1.000  (8 pairs)
+Intra 1-5 scale                : 1.000  (24 pairs)
 Intra 1-4 repulsion scale      : 0.000
 Metal coord radii              : Zn-N 1.200  Zn-O 1.200  M-N 1.200  M-O 1.200 A  (AutoDock Vina default)
-Metal atoms in receptor        : 0 Zn, 0 other metal
-Torsion potential scale        : 0.000 (0 of 1 torsions active, 0 move no heavy atom; sp2-sp3 on, search + polish)
+Metal atoms in receptor        : 0 Zn, 1 other metal
+Torsion potential scale        : 0.000 (1 of 5 torsions active, 3 move no heavy atom; sp2-sp3 on, search + polish)
 
-Affinity (Vina, kcal/mol)      : -6.7854
-Intermolecular energy          : -7.1821 kcal/mol
-Intramolecular energy          : 0.1359 kcal/mol
-Total (objective)              : -7.0462 kcal/mol
-Energy evals                   : 202337 (202337 /run)
+Affinity (Vina, kcal/mol)      : -8.0313
+Intermolecular energy          : -9.6746 kcal/mol
+Intramolecular energy          : 0.0578 kcal/mol
+Total (objective)              : -9.6169 kcal/mol
+Energy evals                   : 173164 (173164 /run)
 Modes (RMSD-clustered)         : 8
-  mode  1  affinity= -6.7854  inter= -7.1821
-  mode  2  affinity= -6.1712  inter= -6.5319
-  mode  3  affinity= -5.4110  inter= -5.7273
-  mode  4  affinity= -4.9219  inter= -5.2097
-  mode  5  affinity= -4.7099  inter= -4.9852
-  mode  6  affinity= -4.2588  inter= -4.5078
-  mode  7  affinity= -4.2326  inter= -4.4800
-  mode  8  affinity= -4.0677  inter= -4.3055
+  mode  1  affinity= -8.0313  inter= -9.6746
+  mode  2  affinity= -7.8791  inter= -9.4912
+  mode  3  affinity= -7.5656  inter= -9.1136
+  mode  4  affinity= -7.0016  inter= -8.4342
+  mode  5  affinity= -6.8966  inter= -8.3077
+  mode  6  affinity= -6.2275  inter= -7.5017
+  mode  7  affinity= -6.1427  inter= -7.3995
+  mode  8  affinity= -5.5946  inter= -6.7393
 
 Output poses                   : out.pdbqt
 ```
@@ -169,7 +169,7 @@ Output poses                   : out.pdbqt
 `--native NATIVE.pdbqt` を付けると各モード行の末尾に参照ポーズからの RMSD が付く:
 
 ```
-  mode  1  affinity= -6.7854  inter= -7.1821  rmsd_to_native= 1.543 Å
+  mode  1  affinity= -8.0313  inter= -9.6746  rmsd_to_native= 5.321 Å
 ```
 
 `Mode defaults applied` の行は、`[run]` で明示されていないキーに入った**モード別の既定**
@@ -374,7 +374,7 @@ scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32
 | `torsion_scale` | 0.0 | ねじれポテンシャルの係数（0.0 = 無効 ＝ AutoDock Vina と同じ）。sp2-sp3 単結合などの回転障壁を加える。 |
 | `torsion_sp2_sp3` | true | `torsion_scale > 0` のとき、sp2-sp3 単結合の規則を使うか。 |
 | `torsion_polish_only` | false | ねじれポテンシャルを最終精密化だけに掛けるか（探索中は掛けない）。 |
-| `ranking` | `vina` | **最終候補の選び方**（どの時点のエネルギーで順位を決めるか）。`vina`=探索時キーを保ち polish は座標の精密化だけに使う（**AutoDock Vina の規約**）/ `polish`=polish 後の厳密値で付け直す（2026-11-28 より前の挙動）。別名 `search` / `pre_polish` / `post_polish` / `exact` も可。CLI `--ranking` が優先。`rank_key` は `polish` のときだけ効く。 |
+| `ranking` | `polish` | **最終候補の選び方**（畳み込みを polish の前後どちらでやり、どのキーで並べるか）。`polish`=畳み込み → 生き残りを polish → 厳密値で付け直す（**既定**）/ `vina`=全候補を polish → 畳み込み → 厳密 inter+intra で並べる（**AutoDock Vina の規約**、polish 回数が `n_runs × n_pool_modes` 件に増える）。綴りはこの 2 つだけで、**別名は無い**。CLI `--ranking` が優先。`rank_key` は `polish` のときだけ効く。`--search vina` とは無関係。根拠は §3「最終候補の選び方」。 |
 | `rank_key` | `inter` | **最終順位**（出力モードの並べ替え）のキー。`inter`=分子間のみ（既定、Vina の `REMARK VINA RESULT` の基準）/ `inter_intra`=分子間＋分子内（**AutoDock Vina の `poses.sort()` と同じ**）/ `objective`=polish の全目的関数。別名 `inter+intra` / `total` も可。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。`inter_intra` は 1 位が 1/3 の run で入れ替わるが top-1 は落ちる（HOLOGAP tier F −28 run p=0.0203、Astex でも劣る）ので既定は `inter`。 |
 | `rank_by_objective` | false | 候補の保持と最終順位を**全目的関数**（分子間＋箱の罰則＋分子内＋ねじれ）で付けるか。**既定 false** は AutoDock Vina と同じで、最終順位は分子間だけで付ける。 |
 | `metal_coord_radius` | 1.2 | 金属が**水素結合の受容原子**（N/O）と対になるときの実効半径（Å）。**1.2 = AutoDock Vina。** 4 つの組（Zn-N, Zn-O, 他の金属-N, 他の金属-O）だけに効き、炭素や硫黄など受容原子でない相手は 1.2 のまま。 |
@@ -450,41 +450,50 @@ Vina（CLI 既定 9）より広い。`rank_key` は Vina（`inter + intra`）と
 
 #### 最終候補の選び方（`ranking`）
 
-polish（代表ポーズの厳密 f64 精密化）は座標を動かすので、順位を polish の**後**に
-付け直すか、polish の**前**（探索時）のキーを保つかで選ばれるポーズが変わる。
+polish（厳密 f64・cap 無しの精密化）は座標を動かすので、**畳み込みを polish の前に
+やるか後にやるか**で、区別されるポーズも順位も変わる。`ranking` はこの段の順序と
+順位キーをまとめて切り替える。
 
-| 値 | 順位を決める値 | polish の役割 | AutoDock Vina |
+| 値 | 段の順序 | 順位キー | polish 回数 |
 |---|---|---|---|
-| **`vina`（既定）** | 探索時のキー（プールの `inter`） | 座標の精密化だけ | **同じ規約** |
-| `polish` | polish 後の厳密エネルギー（`rank_key` に従う） | 座標の精密化＋順位の決定 | — |
+| **`polish`（既定）** | 畳み込み → 生き残りを polish | polish 後の厳密値（`rank_key` に従う） | `polish_modes` 件 |
+| `vina` | **全候補を polish → 畳み込み** | polish 後の厳密 `inter + intra`（`rank_key` は見ない） | `n_runs × n_pool_modes` 件 |
 
-AutoDock Vina は `poses.sort()` を**再スコアの前**の `e` で行い、その後 `poses[i].e` を
-入れ替えても**再ソートしない**。`vina` はこれに対応する。
+`vina` は **AutoDock Vina の規約**である。Vina は MC で受理したポーズを保持する直前に
+`authentic_v`（cap 無し）で最適化し、**その座標に対して**重複排除（`min_rmsd`）と
+`poses.sort()`（`e = all_grids + inter_pairs + intra_pairs + lig_intra`）を行う。つまり
+畳み込みと順位がどちらも cap 無し最適化後の座標で決まる。順位キーだけを合わせても
+再現できないのはこのためである。
 
-**既定を `vina` にしたのは実測が根拠である。** Astex 85 複合体を `vina --score_only` で
-全モード再採点し、「厳密 argmax が自前の 1 位と食い違う割合」を測ると:
+**実測**（tpe、対称性考慮 RMSD、top-1、McNemar 両側）:
 
-| ツール | 厳密 argmax ≠ 自前 1 位 |
-|---|---|
-| ist-dock（`polish` 相当） | **1.2% (1/84)** |
-| AutoDock Vina | 10.6% (9/85) |
-| GWOvina | 17.6% (15/85) |
+| セット | `polish` | `vina` | 差 | p |
+|---|---|---|---|---|
+| Astex 85 標的 × 3 seed（255 run） | 74.9% (191/255) | 72.5% (185/255) | −6 | 0.180 |
+| HOLOGAP tier F（3,249 run） | 22.3% (724/3249) | 21.7% (706/3249) | −18 | 0.151 |
 
-**ist-dock だけが厳密 argmax に張り付いていた。** 争点となった複合体では Vina も GWOvina も
-同一ポーズを生成していながら（ポーズ間 RMSD 0.10〜0.19 Å）、より深い厳密値を自分のコピーに
-与えつつ 2〜6 位に置いていた。つまり Vina スコア関数の大域極小に忠実に従うほど、**深い誤極小も
-忠実に選んでしまう**。選択は探索の後なので `tpe`/`grid` でも `tpe`/`direct` でも同じ失敗が出る
-（7/50 対 8/50、p=1.00）。
+**どちらも `polish` が上だが有意ではない。** 向きが 2 セットで一致しているので既定に
+据えているだけで、決着には seed を増やす必要がある。
 
-`polish` の設計意図は「intra 歪みの大きい near-native を低歪み decoy に負けて捨てない」こと
-だった。切り分け用に残している。
+一方で **`vina` は AutoDock Vina との一致を有意に改善する**。Astex・`--search vina`
+（255 run）で、AutoDock Vina と同じ 2 Å 判定になる run が 89.0% (227/255) → **96.9% (247/255)**
+（p=3.6e-05）。両方が外した run での 1 位ポーズの同一率（ist–ADV の RMSD < 1 Å）も
+52.1% (25/48) → **82.8% (48/58)** で、判定が揃っただけでなく**同じ誤極小を選ぶようになる**。
+Vina 互換性が要る場面では `vina` を選ぶ。
 
-**指定方法**: config の `[run] ranking`、または CLI `--ranking <vina|polish>`（config より優先）。
-`dock` と `screen` の両方にある。実効値は起動時に出る。
+**コスト**: `vina` は polish 回数が増える。tpe（1×40）は全体で +6.4%（HOLOGAP tier F で
+3.285 → 3.496 CPUh）。drift（60×20）は polish 回数が 60 倍になるため未測定。
+
+`polish` の設計意図は「intra 歪みの大きい near-native を低歪み decoy に負けて捨てない」
+ことで、`rank_key` が効くのもこちらだけ。
+
+**指定方法**: config の `[run] ranking`、または CLI `--ranking <polish|vina>`（config より優先）。
+`dock` と `screen` の両方にある。`--search vina`（探索アルゴリズム）とは無関係。実効値は
+起動時に出る。
 
 ```
-Pose ranking                   : vina (search-time key; polish refines coords only; default)   # dock
-Pose ranking (seed)            : vina (search-time key; polish refines coords only; default)   # screen
+Pose ranking                   : polish (cluster first, polish survivors, re-rank; default)   # dock
+Pose ranking (seed)            : polish (cluster first, polish survivors, re-rank; default)   # screen
 ```
 
 `screen` では **seed のポーズ選択にだけ効く**。子分子は seed のコアを剛体で重ね合わせ
@@ -498,20 +507,20 @@ Pose ranking (seed)            : vina (search-time key; polish refines coords on
 
 ```
 MODEL 1
-REMARK VINA RESULT:     -6.785    -6.785    -6.785
-REMARK IST AFFINITY: -6.7854 kcal/mol
-REMARK IST INTER: -7.1821  INTRA: 0.1359  OBJECTIVE: -7.0462 kcal/mol
-REMARK IST SEARCH_KEY: -6.7266 kcal/mol
-REMARK IST RANKING: vina
+REMARK VINA RESULT:     -8.031    -8.031    -8.031
+REMARK IST AFFINITY: -8.0313 kcal/mol
+REMARK IST INTER: -9.6746  INTRA: 0.0578  OBJECTIVE: -9.6169 kcal/mol
+REMARK IST SEARCH_KEY: -9.2181 kcal/mol
+REMARK IST RANKING: polish
 ```
 
-（上の `dock` の出力例と同じ系・同じ seed の実測値。`AFFINITY` / `INTER` / `INTRA` は
-モード 1 の行と一致する。）
+（上の `dock` の出力例と同じ実行（`bench/data/astex/1p62`、`--search tpe --seed 42`）の
+実測値。`AFFINITY` / `INTER` / `INTRA` はモード 1 の行と一致する。）
 
 1 行目は **AutoDock Vina 互換**（`REMARK VINA RESULT: affinity lb ub`）で、既存の解析
 ツールがそのまま読める。下限/上限の推定を持たないので affinity を 3 つ並べる。
-`SEARCH_KEY` は探索時の順位キー（`ranking = "vina"` が使う値）。`--native` 指定時は
-`REMARK IST RMSD_TO_NATIVE` も付く。
+`SEARCH_KEY` は探索時の順位キー（run 内プールの保持キー。`polish` の同点時の副キー）。
+`RANKING` はそのポーズを選んだ手法。`--native` 指定時は `REMARK IST RMSD_TO_NATIVE` も付く。
 
 #### `tpe` モード（TPE=Tree-structured Parzen Estimator）
 `--search tpe` / `search = "tpe"` で選択。TPEvina-2.0（PSOVina 派生）の TPE を移植したもの。各次元を
