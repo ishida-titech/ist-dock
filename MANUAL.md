@@ -65,7 +65,7 @@ x86-64・厳密 f64・決定論的。有効化した `.cargo/config.toml` は gi
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.0.2 (git <build hash>)
+# IST-Dock  v1.0.3 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -123,7 +123,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.0.2 (git <build hash>)
+# IST-Dock  v1.0.3 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (1920 atoms scored)
 Ligand   : ligand.pdbqt  (18 atoms scored)
@@ -148,20 +148,20 @@ Metal coord radii              : Zn-N 1.200  Zn-O 1.200  M-N 1.200  M-O 1.200 A 
 Metal atoms in receptor        : 0 Zn, 1 other metal
 Torsion potential scale        : 0.000 (1 of 5 torsions active, 3 move no heavy atom; sp2-sp3 on, search + polish)
 
-Affinity (Vina, kcal/mol)      : -8.0313
-Intermolecular energy          : -9.6746 kcal/mol
-Intramolecular energy          : 0.0578 kcal/mol
-Total (objective)              : -9.6169 kcal/mol
-Energy evals                   : 173164 (173164 /run)
+Affinity (Vina, kcal/mol)      : -8.0219
+Intermolecular energy          : -9.6632 kcal/mol
+Intramolecular energy          : 0.0646 kcal/mol
+Total (objective)              : -9.5987 kcal/mol
+Energy evals                   : 136040 (136040 /run)
 Modes (RMSD-clustered)         : 8
-  mode  1  affinity= -8.0313  inter= -9.6746
-  mode  2  affinity= -7.8791  inter= -9.4912
-  mode  3  affinity= -7.5656  inter= -9.1136
-  mode  4  affinity= -7.0016  inter= -8.4342
-  mode  5  affinity= -6.8966  inter= -8.3077
-  mode  6  affinity= -6.2275  inter= -7.5017
-  mode  7  affinity= -6.1427  inter= -7.3995
-  mode  8  affinity= -5.5946  inter= -6.7393
+  mode  1  affinity= -8.0219  inter= -9.6632
+  mode  2  affinity= -7.8657  inter= -9.4752
+  mode  3  affinity= -7.6338  inter= -9.1958
+  mode  4  affinity= -6.9891  inter= -8.4192
+  mode  5  affinity= -6.8960  inter= -8.3069
+  mode  6  affinity= -6.1683  inter= -7.4304
+  mode  7  affinity= -6.1423  inter= -7.3991
+  mode  8  affinity= -5.1598  inter= -6.2155
 
 Output poses                   : out.pdbqt
 ```
@@ -169,7 +169,7 @@ Output poses                   : out.pdbqt
 `--native NATIVE.pdbqt` を付けると各モード行の末尾に参照ポーズからの RMSD が付く:
 
 ```
-  mode  1  affinity= -8.0313  inter= -9.6746  rmsd_to_native= 5.321 Å
+  mode  1  affinity= -8.0219  inter= -9.6632  rmsd_to_native= 5.313 Å
 ```
 
 `Mode defaults applied` の行は、`[run]` で明示されていないキーに入った**モード別の既定**
@@ -500,6 +500,47 @@ Pose ranking (seed)            : polish (cluster first, polish survivors, re-ran
 （Phase 2）、R 基の torsion だけ局所最適化する（Phase 3）経路で、run 間マージ・polish・
 最終クラスタを通らないため、最終候補の選択そのものが発生しない。
 
+#### 局所最適化の初期ステップの上限（v1.0.3）
+
+局所最適化は **BFGS ＋ バックトラッキング直線探索（Armijo）**で、全探索モード・全呼び出しが
+同じ実装を通る。直線探索の初期ステップは**生の勾配単位**なので、初回の方向
+（最急降下 p = −grad）では試行変位が `step · ‖grad‖` になる。激突配置（勾配ノルム 100 超）
+では一歩が数十 Å・数十 rad になり、**摂動の大きさが移動の大きさを決めていない制御外の
+大域拡散**になっていた（降下法としては正しい）。激突回避が初期歩幅の単位の副作用として
+働いていた形である。
+
+v1.0.3 で、**各反復の直線探索の初期ステップを自由度のブロックごとに切る**:
+
+```
+step ← min( step_init, 2.0 / ‖並進‖, 0.6 / ‖回転‖, 0.6 / ‖ねじれ‖ )   ※ノルム 0 の項は飛ばす
+```
+
+並進は Å、回転（scaled-axis）とねじれは rad。Armijo 判定（c1=1e-4）、後退（×0.5 最大 40 回）、
+ウォームスタート（前回採択 ×2、上限 1.0）は従来どおりで、**上限より小さい歩幅には触らない**。
+設定では変更できない固定値である（`crates/ist-dock/src/optimizer.rs`）。
+
+**実測（Astex 85 標的 × 独立な 2 つの seed 集合 × 10 seed = 1,700 対、`tpe`、対称性考慮 RMSD、
+top-1、McNemar 両側）**: 期待標的数 62.95 → 63.80 の **+0.85 標的**（74.1% (1259/1700) →
+75.1% (1276/1700)、38 対 55、**95% 信頼区間 −0.169〜+2.104 ポイント、p=0.0966**）。
+**差は検出できていない**（1,700 対で検出できるのはこの区間の範囲まで）。向きは 2 つの
+seed 集合で一致した（+0.40 と +1.30 標的）。
+
+**コストは実質無料**: 1 プロセス 1 スレッドの逐次 170 run で **CPU −0.92% / 実時間 −0.93% /
+エネルギー評価回数 −1.17%**。標的ごとには散る（CPU 比の中央 0.961、最小 0.799、最大 1.445、
+速くなったのは 61/85 標的）。低自由度で評価回数が減り（torsion 0〜2 で −12.5%）、
+高自由度で増える（torsion 9 以上で +19.8%）。
+
+**併せて観測された変化**: 保持ポーズ数が 7.439 → 6.985（**−6.1%**）に減り、
+候補全体での成功も両 seed 集合で減る側に揃った（合計 −13 件、区間 −1.712〜+0.250 ポイント、
+p=0.148）。探索対象 torsion 9 以上の帯では top-1 が −0.45 標的と逆転するが、6 標的 120 run で
+1ygc 単独（torsion 11、30.0% (6/20) → 0.0% (0/20)）が支配しており、この帯では判定できない。
+差が出たのは 14/85 標的で、残り 71 標的は同数である。
+
+**既定の出力は変わる**: 同一 seed でも出力ポーズは 100.0% (85/85) の標的・
+100.0% (1700/1700) の run で変化する。v1.0.2 以前の結果と直接は比較できない。
+上限を無限大にしたビルドが v1.0.2 と出力までバイト一致することは
+14 標的 × 3 seed × 4 モード = 168 組すべてで確認済み。
+
 #### 出力ポーズのスコア（REMARK）
 
 `dock` の出力 PDBQT は各 MODEL にスコアを書く。これが無いと保存したポーズから順位の
@@ -507,10 +548,10 @@ Pose ranking (seed)            : polish (cluster first, polish survivors, re-ran
 
 ```
 MODEL 1
-REMARK VINA RESULT:     -8.031    -8.031    -8.031
-REMARK IST AFFINITY: -8.0313 kcal/mol
-REMARK IST INTER: -9.6746  INTRA: 0.0578  OBJECTIVE: -9.6169 kcal/mol
-REMARK IST SEARCH_KEY: -9.2181 kcal/mol
+REMARK VINA RESULT:     -8.022    -8.022    -8.022
+REMARK IST AFFINITY: -8.0219 kcal/mol
+REMARK IST INTER: -9.6632  INTRA: 0.0646  OBJECTIVE: -9.5987 kcal/mol
+REMARK IST SEARCH_KEY: -9.2197 kcal/mol
 REMARK IST RANKING: polish
 ```
 

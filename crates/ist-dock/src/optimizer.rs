@@ -16,6 +16,22 @@ const GRAD_EPS: f64 = 1e-4;
 /// Armijo 条件の係数。
 const ARMIJO_C1: f64 = 1e-4;
 
+/// 直線探索の初期ステップで許す **1 反復あたりの最大並進**（Å）。
+///
+/// 初期ステップは生の勾配単位なので、初回の方向（最急降下 p = −grad）では試行変位が
+/// `step · ‖grad‖` になる。激突配置（勾配ノルム 100 超）では一歩が数十 Å・数十 rad に
+/// なる。降下法としては正しいが、**摂動の大きさが移動の大きさを決めていない制御外の
+/// 大域拡散**であり、激突回避が初期歩幅の単位の副作用として働いていた。
+/// そこで初期ステップを自由度ブロックごとに切る。
+///
+/// 動機づけの元になった別測定（**本リポジトリでは再現していない**）では、探索段の
+/// 局所最適化の 5–17% が初手で 5 Å 以上並進し、最大 20.3 Å（箱の一辺は 10.5–16.5 Å）、
+/// 回転は最大 96 rad と報告されている。本リポジトリで確認したのは効果の測定
+/// （MANUAL.md §3「局所最適化の初期ステップの上限」）のみである。
+const MAX_TRANS_STEP: f64 = 2.0;
+/// 同、**1 反復あたりの最大角度**（rad）。回転ベクトル（3 次元）と全ねじれに別々に適用する。
+const MAX_ANGLE_STEP: f64 = 0.6;
+
 /// 局所最適化の結果。
 pub struct LocalResult {
     pub conf: Conformation,
@@ -83,7 +99,7 @@ where
     let mut ws = BfgsWorkspace::new(n);
     // 直線探索の初期ステップをウォームスタート: 生の勾配単位で 1.0 は過大になりやすく毎反復多数の
     // 後退を招く。前回採択ステップを起点（×2, 上限 1.0）にして後退回数を減らす（Newton 域では 1.0 に復帰）。
-    let mut step_init = 1.0;
+    let mut step_init: f64 = 1.0;
 
     for _ in 0..max_iter {
         if grad.norm() < 1e-4 {
@@ -99,7 +115,31 @@ where
         // バックトラッキング直線探索（Armijo）。各試行で value+gradient を一括評価し、Armijo 判定には
         // 値のみ使う。採択試行の勾配は gbuf に残り BFGS 更新へ再利用される。初期ステップはウォームスタート値。
         let g_dot_p = grad.dot(&p);
+        // 初期ステップを自由度ブロックごとに切る: 並進 ‖Δ‖ <= MAX_TRANS_STEP Å、
+        // 回転ベクトル ‖Δ‖ <= MAX_ANGLE_STEP rad、全ねじれ ‖Δ‖ <= MAX_ANGLE_STEP rad。
+        // ノルム 0 のブロックは飛ばす。上限より小さい歩幅には触らない（min のみ）。
+        // 後退（×0.5）・Armijo 判定・ウォームスタートは従来どおり。
+        let (mut sq_tr, mut sq_rot, mut sq_tor) = (0.0, 0.0, 0.0);
+        for (j, &idx) in free.iter().enumerate() {
+            let v = p[j] * p[j];
+            if idx < 3 {
+                sq_tr += v;
+            } else if idx < 6 {
+                sq_rot += v;
+            } else {
+                sq_tor += v;
+            }
+        }
         let mut step = step_init;
+        for (sq, cap) in [
+            (sq_tr, MAX_TRANS_STEP),
+            (sq_rot, MAX_ANGLE_STEP),
+            (sq_tor, MAX_ANGLE_STEP),
+        ] {
+            if sq > 0.0 {
+                step = step.min(cap / sq.sqrt());
+            }
+        }
         let mut accepted = false;
         let mut new_conf = conf.clone();
         let mut new_energy = energy;
@@ -253,6 +293,50 @@ mod tests {
         let res = minimize_free_fd(start.clone(), &f, 50, &all_dofs(start.dim()));
         assert!(res.energy < 1e-6, "energy {}", res.energy);
         assert!(res.conf.position.norm() < 1e-3);
+    }
+
+    // 初期ステップの上限: 勾配ノルムの大きい二次関数を 1 反復だけ回し、変位が上限以内か。
+    // 上限が無ければ p = −grad で 1 反復に 20 Å 進む（勾配ノルム 20）。
+    #[test]
+    fn caps_first_step_displacement() {
+        let start = Conformation {
+            position: Vec3::new(10.0, 0.0, 0.0),
+            orientation: nalgebra::UnitQuaternion::identity(),
+            torsions: vec![],
+        };
+        // f = |x|^2 → grad = 2x、開始点の勾配ノルムは 20。
+        let f = |c: &Conformation| c.position.norm_squared();
+        let res = minimize_free_fd(start.clone(), &f, 1, &all_dofs(start.dim()));
+        let moved = (res.conf.position - start.position).norm();
+        assert!(
+            moved <= MAX_TRANS_STEP + 1e-6,
+            "1 反復の並進 {moved} が上限 {MAX_TRANS_STEP} を超えた"
+        );
+        // 上限が効いてもなお降下していること（Armijo 採択）。
+        assert!(res.energy < start.position.norm_squared() - 1e-9);
+        // 反復を重ねれば収束する（上限は収束性を壊さない）。
+        let res50 = minimize_free_fd(start.clone(), &f, 50, &all_dofs(start.dim()));
+        assert!(res50.conf.position.norm() < 1e-3, "pos {}", res50.conf.position.norm());
+    }
+
+    // 角度側の上限: ねじれのみの自由度で 1 反復の変位が上限以内か。
+    #[test]
+    fn caps_first_step_torsion() {
+        let start = Conformation {
+            position: Vec3::new(0.0, 0.0, 0.0),
+            orientation: nalgebra::UnitQuaternion::identity(),
+            torsions: vec![5.0, -5.0],
+        };
+        // grad = 2θ → 勾配ノルムは 2·‖(5,−5)‖ ≈ 14.14。
+        let f = |c: &Conformation| c.torsions.iter().map(|t| t * t).sum::<f64>();
+        let res = minimize_free_fd(start.clone(), &f, 1, &torsions_only(&[0, 1]));
+        let moved = ((res.conf.torsions[0] - start.torsions[0]).powi(2)
+            + (res.conf.torsions[1] - start.torsions[1]).powi(2))
+        .sqrt();
+        assert!(
+            moved <= MAX_ANGLE_STEP + 1e-6,
+            "1 反復のねじれ変位 {moved} が上限 {MAX_ANGLE_STEP} を超えた"
+        );
     }
 
     // torsion 限定最適化は torsion のみ動かし、並進・回転（コア）は固定したまま。

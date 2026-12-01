@@ -4,7 +4,7 @@
 
 IST-Dock uses only geometry and physicochemical calculation (an AutoDock Vina–compatible scoring function) — no machine-learning model. Its scores match `vina --score_only` to within `<1e-2`, and every run is **bit-for-bit reproducible** for a given seed.
 
-> Status: research software, `v1.0.2`. The detailed manual (`MANUAL.md`) is written in Japanese.
+> Status: research software, `v1.0.3`. The detailed manual (`MANUAL.md`) is written in Japanese.
 
 ---
 
@@ -26,7 +26,7 @@ IST-Dock uses only geometry and physicochemical calculation (an AutoDock Vina–
 
 `tpe` matches AutoDock Vina on top-1 within 5 runs (McNemar p=0.40) at 1/15.3 the CPU
 cost. RMSD is symmetry-aware in-place heavy-atom RMSD; `sampling` is the best RMSD among
-the retained poses. One thread per run, `v1.0.2`. Details in `MANUAL.md` §3.
+the retained poses. One thread per run, `v1.0.3`. Details in `MANUAL.md` §3.
 
 ---
 
