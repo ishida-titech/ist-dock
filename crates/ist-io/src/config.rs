@@ -246,7 +246,13 @@ impl SearchMode {
 }
 
 /// 実行パラメータ（既定値あり）。
+///
+/// **未知のキーは拒否する**（`deny_unknown_fields`）。黙って無視すると、廃止済みの
+/// キーや綴り間違いを書いた設定ファイルが既定値のまま走ってしまい、測定では
+/// 「条件名だけが付いた既定条件」を本物の条件として記録してしまう。設定の
+/// 取り違えはエラーで止めるほうが安全なので、読めないキーがあれば起動時に失敗させる。
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunOpts {
     #[serde(default = "default_seed")]
     pub seed: u64,
@@ -984,6 +990,43 @@ mod tests {
             assert!(
                 parse_with_mode(&toml, None).is_err(),
                 "search=\"{name}\" は拒否されるべき"
+            );
+        }
+    }
+
+    /// `[run]` の未知キーはエラーにする。黙って無視すると、廃止済みのキーや
+    /// 綴り間違いを書いた設定が既定値のまま走り、測定では「条件名だけが付いた
+    /// 既定条件」を本物の条件として記録してしまう。
+    #[test]
+    fn unknown_run_keys_are_rejected() {
+        let head = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\n";
+        // 廃止済みのキー・綴り間違い・存在しないキーのいずれも拒否する。
+        for bad in [
+            "tpe_skip_local = true",
+            "tpe_skip_cos = 0.9",
+            "qvina_cos = 0.9",
+            "tpe_skip_dup_chain = true",
+            "tpe_dedup_obs = true",
+            "skip_loc = \"qvina2\"",
+        ] {
+            let toml = format!("{head}{bad}\n");
+            let e = parse_with_mode(&toml, None)
+                .expect_err(&format!("[run] の {bad} は拒否されるべき"));
+            let msg = e.to_string();
+            assert!(msg.contains("unknown field"), "想定外のエラー: {msg}");
+        }
+        // 既知のキーはそのまま通る（過剰な拒否になっていないことの確認）。
+        // `n_modes` は `n_output_modes` の alias なので既知。
+        for good in [
+            "skip_local = \"qvina2\"",
+            "skip_cos = 0.95",
+            "n_runs = 4",
+            "n_modes = 20",
+        ] {
+            let toml = format!("{head}{good}\n");
+            assert!(
+                parse_with_mode(&toml, None).is_ok(),
+                "[run] の {good} は通るべき"
             );
         }
     }
