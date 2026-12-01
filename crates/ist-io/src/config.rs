@@ -170,28 +170,79 @@ pub enum Scoring {
     Grid,
 }
 
-/// 探索モード。`drift`=ドリフト鎖 ILS（旧称 standard・決定論）/ `drift_qvina2`=ドリフト鎖に QuickVina2 の局所探索
-/// スキップを載せた ist 独自版（軽い per-run × best-of-60）/ `qvina2`=**本来の QuickVina2 相当**（Vina 忠実 MC＋
-/// 局所探索スキップ, exhaustiveness=8）/ `vina`=Vina 忠実 MC（毎ステップ収束まで BFGS。実装レベル差の切り分け用）。
-/// `qvinaw`（QuickVina-W: 協調 blind docking・非決定論）は後続フェーズ。
+/// 探索モード。`tpe`=共有観測 TPE（既定）/ `drift`=ドリフト鎖 ILS（旧称 `standard`）/
+/// `vina`=Vina 忠実 MC。**局所探索スキップはモードではなく [`SkipLocal`]（`skip_local`）が持つ。**
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchMode {
-    /// **既定モード**（TPE, Tree-structured Parzen Estimator）。共有観測プールの逐次 Parzen サンプリング探索に
-    /// 局所チェーン・局所探索スキップ・TORSDOF 条件付き軽量化を載せた低予算プリセット（n_runs=1）。dock/screen 共通。
+    /// **既定モード**（TPE, Tree-structured Parzen Estimator）。共有観測プールの逐次 Parzen サンプリング。
     #[default]
     Tpe,
-    /// ドリフト鎖 ILS（best-of-60）。旧既定。旧称 `standard`（後方互換で受理）。
+    /// ドリフト鎖 ILS（軽い per-run の best-of-N）。旧称 `standard`（後方互換で受理）。
     #[serde(alias = "standard")]
     Drift,
-    /// ドリフト鎖 ILS（`drift`）に QuickVina2 の局所探索スキップだけを載せた ist 独自版（軽い per-run ×
-    /// best-of-60, n_runs=60）。基盤が Vina でない点で本来の QuickVina2 とは別物（下記 `qvina2` が忠実版）。
-    #[serde(rename = "drift_qvina2")]
-    DriftQvina2,
-    /// **本来の QuickVina2 相当**: Vina 忠実 MC（各ステップ Vina の per-step 局所探索上限・Vina 変異/温度）に
-    /// 局所探索スキップを載せた版。n_runs=exhaustiveness=8（Vina と同予算）。
-    Qvina2,
+    /// Vina 忠実 MC（各ステップ Vina の per-step 局所探索上限・Vina の変異/温度）。
     Vina,
+}
+
+/// **局所探索スキップの方式**（`[run] skip_local`）。探索モードとは独立に選ぶ。
+///
+/// 判定規則はどの方式も同じで、候補点の勾配が近傍の既知斜面と同じ向き（cos > `skip_cos`）なら
+/// 同一 basin へ向かうと見て、その候補に紐づく局所最適化をやめる。方式が違うのは**適用範囲**と
+/// **やめる仕事の量**である。
+///
+/// - `Qvina2`: QuickVina2 由来。**全リガンド**に適用する。MC 系（`drift`/`vina` 基盤）では
+///   そのステップの局所最適化 1 回を省き、ステップは棄却扱いになる。
+/// - `TpeRigid`: `Qvina2` を**剛直なリガンドに限って**適用する（自由 torsion 数 < `tpe_skip_torsdof`）。
+///   **`tpe` 専用**。`tpe` では 1 候補に初期の局所最適化と追加探索（`tpe_local_chain` 歩）が紐づくので、
+///   省かれる仕事は MC より大きく、モデルへの観測記録も落ちる（以後の提案分布が変わる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkipLocal {
+    /// スキップしない。
+    #[default]
+    Off,
+    /// QuickVina2 由来のスキップを全リガンドに適用する。
+    Qvina2,
+    /// `Qvina2` を剛直なリガンドに限って適用する。`tpe` 専用。
+    TpeRigid,
+}
+
+impl<'de> Deserialize<'de> for SkipLocal {
+    /// `false`（真偽値）と文字列 `"off"` / `"qvina2"` / `"tpe_rigid"` を受理する。
+    /// `true` はどの方式を指すか決まらないので拒否し、方式名を書くよう促す。
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(false) => Ok(SkipLocal::Off),
+            Raw::Bool(true) => Err(D::Error::custom(
+                "skip_local = true is ambiguous: write \"qvina2\" (all ligands) or \"tpe_rigid\" (rigid only, tpe)",
+            )),
+            Raw::Str(v) => match v.to_ascii_lowercase().as_str() {
+                "off" | "false" | "none" => Ok(SkipLocal::Off),
+                "qvina2" => Ok(SkipLocal::Qvina2),
+                "tpe_rigid" | "tperigid" => Ok(SkipLocal::TpeRigid),
+                other => Err(D::Error::custom(format!(
+                    "unknown skip_local '{other}' (false|\"qvina2\"|\"tpe_rigid\")"
+                ))),
+            },
+        }
+    }
+}
+
+impl SearchMode {
+    /// モードごとの `skip_local` 既定。
+    pub fn default_skip_local(self) -> SkipLocal {
+        match self {
+            SearchMode::Tpe => SkipLocal::TpeRigid,
+            _ => SkipLocal::Off,
+        }
+    }
 }
 
 /// 実行パラメータ（既定値あり）。
@@ -200,7 +251,7 @@ pub struct RunOpts {
     #[serde(default = "default_seed")]
     pub seed: u64,
     /// 独立 run 数（探索の網羅性）。**未指定なら探索モード別の既定**（`resolve_n_runs`）:
-    /// tpe=1（局所チェーンで restart を代替）、vina/qvina2=8（exhaustiveness 相当）、drift/drift_qvina2=60
+    /// tpe=1（周辺探索で restart を代替）、vina=8（exhaustiveness 相当）、drift=60
     /// （軽い per-run を best-of-N）。明示指定すればモードに依らずその値を使う。
     #[serde(default)]
     pub n_runs: Option<usize>,
@@ -214,12 +265,20 @@ pub struct RunOpts {
     /// 退行しうる（実測: 0 で一部標的が退行、2 で全標的中立）。環境変数 `IST_GRID_MARGIN` で更に上書き可。
     #[serde(default = "default_grid_margin")]
     pub grid_margin: f64,
-    /// 探索モード（**既定: tpe**）。`drift`=drift 鎖 ILS、`vina`=Vina 忠実 MC、`qvina2`/`drift_qvina2` など。
+    /// 探索モード（**既定: tpe**）。`drift`=drift 鎖 ILS、`vina`=Vina 忠実 MC。
+    /// 局所探索のスキップは探索モードから独立した `skip_local` で指定する。
     #[serde(default)]
     pub search: SearchMode,
-    /// QuickVina2 の勾配方向一致閾値（cos, 既定 0.95）。CLI `--qvina-cos` で上書き可。
-    #[serde(default = "default_qvina_cos")]
-    pub qvina_cos: f64,
+    /// **局所探索スキップの勾配方向一致閾値**（cos, 既定 0.90）。全探索モード共通。
+    /// 提案（または変異試行点）の勾配が近傍の既知斜面と同じ向き（cos > この値）なら
+    /// 同一 basin へ向かうと判断して局所最適化を省く。高いほど保守的（スキップが少ない）。
+    /// CLI `--skip-cos` で上書き可。
+    #[serde(default = "default_skip_cos")]
+    pub skip_cos: f64,
+    /// **局所探索スキップの方式**（`false` / `"qvina2"` / `"tpe_rigid"`）。未指定なら
+    /// モード別の既定（`tpe`=`"tpe_rigid"`、`drift`/`vina`=`false`）。CLI `--skip-local` で上書き可。
+    #[serde(default)]
+    pub skip_local: Option<SkipLocal>,
     /// 探索中の正エネルギー上限（Vina hunt_cap, 既定 10.0）。激突の暴走を抑える。大きい値（例 1e9）で無効化。
     #[serde(default = "default_hunt_cap")]
     pub hunt_cap: f64,
@@ -433,18 +492,9 @@ pub struct RunOpts {
     /// basin-hop（歩き去り）を抑制。未指定なら 1.0。
     #[serde(default)]
     pub tpe_local_chain_scale: Option<f64>,
-    /// TPE 共有モードの局所探索スキップ（QuickVina2 相当, `TpeParams.skip_local`）。true で非 warmup 提案の
-    /// start を勾配1回で判定し、既知 basin なら初期 BFGS を省く。tpe プリセットでは既定 ON。未指定なら
-    /// ライブラリ既定 false（＝素の TPE とビット一致）。
-    #[serde(default)]
-    pub tpe_skip_local: Option<bool>,
-    /// 局所探索スキップの勾配方向一致閾値（`TpeParams.skip_cos`, cosine）。高いほど保守的（スキップ少）。
-    /// 未指定なら 0.90。
-    #[serde(default)]
-    pub tpe_skip_cos: Option<f64>,
-    /// 局所探索スキップの TORSDOF ゲート閾値（`TpeParams.skip_torsdof`）。`free_torsions.len() < これ` の剛直
-    /// リガンドのみスキップし、柔軟（T≥閾値）では無効化する。スキップの精度コストは高DOF に集中するため剛直側の
-    /// 安価なスキップだけ残す（`docs/findings.202607141756`）。0=ゲート無し（既定・現行とビット一致）。未指定なら 0。
+    /// 局所探索スキップの TORSDOF ゲート閾値（`TpeParams.skip_torsdof`）。`skip_local = "tpe_rigid"` の
+    /// ときだけ効く。`free_torsions.len() < これ` のリガンドのみスキップし、
+    /// それ以上の自由度では無効化する。0=ゲート無し（＝`"qvina2"` と同じ適用範囲）。未指定なら 7。
     #[serde(default)]
     pub tpe_skip_torsdof: Option<usize>,
     /// TORSDOF 条件付き局所チェーン抑制の閾値（`TpeParams.rigid_torsdof`）。`free_torsions.len() < これ` の
@@ -477,7 +527,8 @@ impl Default for RunOpts {
             scoring: Scoring::default(),
             grid_margin: default_grid_margin(),
             search: SearchMode::default(),
-            qvina_cos: default_qvina_cos(),
+            skip_cos: default_skip_cos(),
+            skip_local: None,
             hunt_cap: default_hunt_cap(),
             intra_14_scale: 0.0,
             intra_15_scale: 1.0,
@@ -515,8 +566,6 @@ impl Default for RunOpts {
             tpe_local_chain_margin: None,
             tpe_local_chain_scale: None,
             tpe_nonskip_local_chain_margin: None,
-            tpe_skip_local: None,
-            tpe_skip_cos: None,
             tpe_skip_torsdof: None,
             tpe_rigid_torsdof: None,
             tpe_rigid_local_chain: None,
@@ -580,8 +629,7 @@ fn default_polish_modes() -> usize {
 fn default_hunt_cap() -> f64 {
     10.0
 }
-fn default_qvina_cos() -> f64 {
-    // 74 標的スイープで 0.90 が 0.95 を支配（1.27× 高速かつ精度も僅かに上）。0.85 は更に速いが精度低下大。
+fn default_skip_cos() -> f64 {
     0.90
 }
 fn default_early_stop_patience() -> usize {
@@ -606,11 +654,11 @@ const DEFAULT_N_RUNS_OTHER: usize = 60;
 /// 探索モード別の n_runs 既定（config で未指定のとき使う）。
 pub fn default_n_runs_for(mode: SearchMode) -> usize {
     match mode {
-        // vina と本来の qvina2 は exhaustiveness=8（少数・高コスト run）。
-        SearchMode::Vina | SearchMode::Qvina2 => DEFAULT_N_RUNS_VINA,
+        // vina は exhaustiveness=8（少数・高コスト run）。
+        SearchMode::Vina => DEFAULT_N_RUNS_VINA,
         SearchMode::Tpe => DEFAULT_N_RUNS_TPE,
-        // drift・drift_qvina2 は軽い per-run の best-of-60。
-        _ => DEFAULT_N_RUNS_OTHER,
+        // drift は軽い per-run の best-of-60。
+        SearchMode::Drift => DEFAULT_N_RUNS_OTHER,
     }
 }
 
@@ -623,6 +671,11 @@ impl RunOpts {
 
     /// 実効の**最終順位キー**を解決する。`rank_key` の明示値が最優先。未指定なら
     /// 旧設定 `rank_by_objective` を尊重し（true なら `objective`）、どちらも無ければ `inter`。
+    /// 実効の**局所探索スキップ方式**を解決する。`skip_local` の明示値 > モード別の既定。
+    pub fn resolve_skip_local(&self, mode: SearchMode) -> SkipLocal {
+        self.skip_local.unwrap_or_else(|| mode.default_skip_local())
+    }
+
     pub fn resolve_rank_key(&self) -> RankKey {
         match self.rank_key {
             Some(k) => k,
@@ -650,8 +703,8 @@ fn default_grid_margin() -> f64 {
 /// 分岐は不要）。注入は TOML の生ドキュメント段で行うので、型は serde が解釈する。
 ///
 /// 現在の設定:
-/// - `n_runs`: tpe=1（局所チェーンで restart を代替）/ vina・qvina2=8（Vina の
-///   exhaustiveness と同予算）/ drift・drift_qvina2=60（軽い run の best-of-N）。
+/// - `n_runs`: tpe=1（周辺探索で restart を代替）/ vina=8（Vina の
+///   exhaustiveness と同予算）/ drift=60（軽い run の best-of-N）。
 ///   `RunOpts::resolve_n_runs` と同じ値を返す（`mode_defaults_agree_with_resolve_n_runs`
 ///   で検査する）。
 /// - `n_pool_modes`: tpe=40。tpe は `n_runs`=1 なので run 内プールの広さが保持集合を
@@ -664,8 +717,8 @@ fn default_grid_margin() -> f64 {
 pub fn mode_defaults(mode: SearchMode) -> &'static [(&'static str, &'static str)] {
     match mode {
         SearchMode::Tpe => &[("n_runs", "1"), ("n_pool_modes", "40")],
-        SearchMode::Vina | SearchMode::Qvina2 => &[("n_runs", "8")],
-        SearchMode::Drift | SearchMode::DriftQvina2 => &[("n_runs", "60")],
+        SearchMode::Vina => &[("n_runs", "8")],
+        SearchMode::Drift => &[("n_runs", "60")],
     }
 }
 
@@ -921,12 +974,51 @@ mod tests {
         assert_eq!(c.run.n_runs, Some(1));
     }
 
+    /// 廃止した旧モード名は受理しない（黙って別物として走らないこと）。
+    #[test]
+    fn removed_search_modes_are_rejected() {
+        for name in ["drift_qvina2", "qvina2"] {
+            let toml = format!(
+                "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\nsearch=\"{name}\"\n"
+            );
+            assert!(
+                parse_with_mode(&toml, None).is_err(),
+                "search=\"{name}\" は拒否されるべき"
+            );
+        }
+    }
+
+    /// `skip_local` の既定はモード別。tpe だけ既定でスキップする。
+    #[test]
+    fn skip_local_defaults_per_mode() {
+        let r = RunOpts::default();
+        assert_eq!(r.resolve_skip_local(SearchMode::Tpe), SkipLocal::TpeRigid);
+        assert_eq!(r.resolve_skip_local(SearchMode::Drift), SkipLocal::Off);
+        assert_eq!(r.resolve_skip_local(SearchMode::Vina), SkipLocal::Off);
+    }
+
+    /// `skip_local` は `false` と方式名を受理し、`true`（曖昧）は拒否する。
+    #[test]
+    fn skip_local_parses_bool_false_and_names() {
+        let base = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\n";
+        for (v, want) in [
+            ("false", SkipLocal::Off),
+            ("\"off\"", SkipLocal::Off),
+            ("\"qvina2\"", SkipLocal::Qvina2),
+            ("\"tpe_rigid\"", SkipLocal::TpeRigid),
+        ] {
+            let c = parse_with_mode(&format!("{base}skip_local = {v}\n"), None).unwrap();
+            assert_eq!(c.run.skip_local, Some(want), "skip_local = {v}");
+        }
+        assert!(parse_with_mode(&format!("{base}skip_local = true\n"), None).is_err());
+        assert!(parse_with_mode(&format!("{base}skip_local = \"tpe\"\n"), None).is_err());
+    }
+
     /// 表の n_runs と、従来からある `resolve_n_runs` が同じ値を返すこと。
     /// 二重管理になっているので、食い違えば検査で落ちる。
     #[test]
     fn mode_defaults_agree_with_resolve_n_runs() {
-        for m in [SearchMode::Tpe, SearchMode::Drift, SearchMode::DriftQvina2,
-                  SearchMode::Qvina2, SearchMode::Vina] {
+        for m in [SearchMode::Tpe, SearchMode::Drift, SearchMode::Vina] {
             let from_table: usize = mode_defaults(m)
                 .iter()
                 .find(|(k, _)| *k == "n_runs")

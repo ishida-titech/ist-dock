@@ -23,6 +23,13 @@ MAN = ROOT / "MANUAL.md"
 #   MANUAL が「モード別」と書いていれば mode_defaults にそのキーがあることを検査し、
 #   数値を書いていれば（モード別既定があるのに固定値を書いている＝古い）NG にする。
 MODE_MARK = "モード別"
+# モード別既定の**もう 1 つの経路**: TOML への注入（mode_defaults）ではなく、
+# `RunOpts::resolve_*` が実行時に解決するキー。値はモードごとの match 式なので
+# 表の 1 セルには書けない。ここではキー名と解決関数の対応だけを持ち、その関数が
+# config.rs に実在することを検査する（関数名が変わればこの検査が落ちる）。
+MODE_RESOLVED = {
+    "skip_local": "resolve_skip_local",
+}
 EXPECT = {
     "n_runs": "",            # None（モード別。resolve_n_runs で解決）
     "scoring": "grid",       # Scoring::default()
@@ -118,7 +125,21 @@ def main():
     src, rows = source_defaults(), manual_rows()
     mkeys = mode_default_keys()
     ng, checked, skipped = [], 0, []
+    cfgsrc = CFG.read_text(encoding="utf-8")
     for key, man_val in rows:
+        # resolve_* が解決するモード別既定: 解決関数の実在と MANUAL の表記を見る
+        if key in MODE_RESOLVED:
+            checked += 1
+            fn = MODE_RESOLVED[key]
+            if f"pub fn {fn}(" not in cfgsrc:
+                ng.append((key, norm(man_val),
+                           f"config.rs に {fn} が無い（検査の前提が崩れている）"))
+            elif MODE_MARK not in man_val:
+                ng.append((key, norm(man_val),
+                           f"モード別（{fn} が解決する）"))
+            else:
+                skipped.append((key, f"モード別既定あり（{fn} が解決）"))
+            continue
         # モード別既定を持つキー: MANUAL と mode_defaults の整合だけを見る
         if key in mkeys or MODE_MARK in man_val:
             checked += 1

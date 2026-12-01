@@ -8,7 +8,7 @@ use std::cell::RefCell;
 
 use ist_core::geometry::{rmsd, Vec3};
 use ist_core::scoring::ScoredAtom;
-use ist_io::config::{RankKey, Ranking};
+use ist_io::config::{RankKey, Ranking, SkipLocal};
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
@@ -151,11 +151,15 @@ pub struct SearchParams {
     pub temp_final: f64,
     /// 初期配置を一様ランダムにする（接触棄却を省く）。グリッドで勾配場が滑らかなとき有効。
     pub uniform_start: bool,
-    /// 探索アルゴリズムの種類（既定 Drift＝ドリフト鎖／Qvina2＝局所探索スキップ／Vina＝忠実 MC）。
+    /// 探索アルゴリズムの種類（`Drift`＝ドリフト鎖 ILS／`Vina`＝Vina 忠実 MC／`Tpe`）。
+    /// 局所探索スキップは種類ではなく `skip_local` が持つ。
     pub kind: SearchKind,
+    /// **局所探索スキップの方式**（既定 `Off`）。`Qvina2` は全リガンド、`TpeRigid` は
+    /// 剛直リガンドのみ（`tpe` 専用）。判定の閾値は `skip_cos`。
+    pub skip_local: SkipLocal,
     /// QuickVina2 の勾配方向一致閾値（cos）。近傍の勾配と cos>これで局所探索をスキップ。
     /// 高いほど保守的（スキップ少・速度↓精度↑）、低いほど攻める（スキップ多・速度↑精度↓）。既定 0.90。
-    pub qvina_cos: f64,
+    pub skip_cos: f64,
     /// 探索中の正エネルギー上限（Vina hunt_cap, 既定 10.0）。激突の暴走を抑え深い極小へ抜けやすくする。
     /// polish は常に cap 無し（authentic）。`f64::INFINITY` で無効化。
     pub hunt_cap: f64,
@@ -219,7 +223,8 @@ impl Default for SearchParams {
             temp_final: 1.0,
             uniform_start: false,
             kind: SearchKind::Drift,
-            qvina_cos: 0.90,
+            skip_local: SkipLocal::Off,
+            skip_cos: 0.90,
             hunt_cap: 10.0,
             intra_14_scale: 0.0,
             intra_15_scale: 1.0,
@@ -381,8 +386,9 @@ pub fn auto_n_steps_tpe(n_scored_atoms: usize, n_torsions: usize, step_ratio: f6
 }
 
 /// 探索モードに応じた per-run ステップ数（`SearchParams.n_steps == 0` のとき使う）。
-/// vina・本来の qvina2（vina 基盤）は「少数・高コスト」ステップ（`auto_n_steps_vina`）、それ以外
-/// （drift/drift_qvina2）は通常スケール（`auto_n_steps`）。dock・screen・CLI ログで共通利用し一元化する。
+/// vina は「少数・高コスト」ステップ（`auto_n_steps_vina`）、drift は通常スケール
+/// （`auto_n_steps`）。dock・screen・CLI ログで共通利用し一元化する。
+/// 局所探索のスキップ（`skip_local`）はステップ数に影響しない。
 /// `tpe_step_ratio` は tpe-mode のみで使う（`TpeParams.step_ratio` を渡す。他モードでは無視）。
 pub fn auto_n_steps_for(
     kind: SearchKind,
@@ -391,8 +397,8 @@ pub fn auto_n_steps_for(
     tpe_step_ratio: f64,
 ) -> usize {
     match kind {
-        // vina と本来の qvina2（vina 基盤）は「少数・高コスト」ステップ。drift_qvina2 は通常スケール。
-        SearchKind::Vina | SearchKind::Qvina2 => auto_n_steps_vina(n_scored_atoms, n_torsions),
+        // vina は「少数・高コスト」ステップ。drift は通常スケール。
+        SearchKind::Vina => auto_n_steps_vina(n_scored_atoms, n_torsions),
         SearchKind::Tpe => auto_n_steps_tpe(n_scored_atoms, n_torsions, tpe_step_ratio),
         _ => auto_n_steps(n_scored_atoms, n_torsions),
     }
@@ -456,11 +462,7 @@ pub enum SearchKind {
     /// ドリフト鎖 ILS（既定）: 各ステップ浅い局所最適化（`chain_iters`）で広く探索。
     #[default]
     Drift,
-    /// ドリフト鎖＋QuickVina2 の局所探索スキップ（ist 独自・軽い per-run × best-of-N・決定論維持）。
-    DriftQvina2,
-    /// **本来の QuickVina2 相当**: Vina 忠実 MC（Vina の per-step 局所探索上限・Vina 変異/温度）＋局所探索スキップ。
-    Qvina2,
-    /// Vina 忠実 MC: 各ステップ**収束まで BFGS**（実装レベル差の切り分け用）。
+    /// Vina 忠実 MC: 各ステップ Vina の per-step 局所探索上限・Vina の変異/温度。
     Vina,
     /// TPE（Tree-structured Parzen Estimator）: TPEvina 由来の Parzen サンプリング探索（opt-in）。
     Tpe,
@@ -758,12 +760,12 @@ fn single_run(
     run_id: usize,
     trace: bool,
 ) -> (Vec<(Conformation, f64)>, u64, Vec<TraceRecord>) {
-    // 各ステップの局所最適化反復: drift/drift_qvina2 は浅い `chain_iters`、vina/qvina2 は **AutoDock Vina の
+    // 各ステップの局所最適化反復: drift は浅い `chain_iters`、vina は **AutoDock Vina の
     // per-step 局所探索上限**に一致させる（`max_steps = ssd_par.evals = (25 + num_movable_atoms)/3`,
     // main.cpp）。num_movable_atoms は重原子数で近似。Vina は収束させず浅くキャップするので、
     // これで per-step コストも Vina 相当になる（多ステップ×浅局所＝Vina の探索形）。
-    // Vina 基盤（忠実 MC）か: 純 vina に加え、本来の qvina2（vina 基盤＋スキップ）も含む。
-    let is_vina = matches!(params.kind, SearchKind::Vina | SearchKind::Qvina2);
+    // Vina 基盤（忠実 MC）か。
+    let is_vina = params.kind == SearchKind::Vina;
     let step_iters = if is_vina {
         ((25 + lig.n_scored()) / 3).max(1)
     } else {
@@ -832,9 +834,10 @@ fn single_run(
     let mut stale = 0usize;
 
     // QuickVina2: 変異後の試行点が「新しい井戸」でなければ局所探索をスキップ（per-run 履歴＝決定論）。
-    // drift_qvina2（ドリフト基盤）・qvina2（vina 基盤）の両方で有効。
-    let mut history = matches!(params.kind, SearchKind::DriftQvina2 | SearchKind::Qvina2)
-        .then(|| HistoryBuffer::new(QVinaParams::for_dofs(free_dofs.len(), params.qvina_cos)));
+    // drift・vina のどちらの基盤でも効く。MC 系で有効なのは `Qvina2`（全リガンド）だけで、
+    // `TpeRigid` は tpe 専用なので CLI 層で弾く。
+    let mut history = (params.skip_local == SkipLocal::Qvina2)
+        .then(|| HistoryBuffer::new(QVinaParams::for_dofs(free_dofs.len(), params.skip_cos)));
 
     // 反復局所探索（ILS）＋焼きなまし: 毎ステップ 1 自由度変異 → 浅い局所最適化 → Metropolis 受理。
     let mut mut_delta: Vec<f64> = Vec::new();
@@ -1207,8 +1210,13 @@ fn single_search_tpe_shared(
     // TORSDOF ゲート: skip_torsdof>0 のとき柔軟リガンド（free torsion 数 ≥ 閾値）ではスキップを無効化する
     // （スキップの精度コストは高DOF に集中, `docs/findings.202607141756`）。0 では全リガンドに適用＝バイト不変。
     // スキップは RNG 不使用ゆえ、無効化しても search の RNG ストリームは不変＝skip OFF と決定論的に一致。
-    let skip_active =
-        tp.skip_local && (tp.skip_torsdof == 0 || free_torsions.len() < tp.skip_torsdof);
+    let skip_active = match params.skip_local {
+        SkipLocal::Off => false,
+        // 全リガンドに適用（QuickVina2 と同じ適用範囲）。
+        SkipLocal::Qvina2 => true,
+        // 剛直リガンドに限定（自由 torsion 数 < tpe_skip_torsdof。0 ならゲート無し）。
+        SkipLocal::TpeRigid => tp.skip_torsdof == 0 || free_torsions.len() < tp.skip_torsdof,
+    };
     let mut skip_history = skip_active
         .then(|| HistoryBuffer::new(QVinaParams::for_dofs(free_dofs.len(), tp.skip_cos)));
     // 局所チェーン margin の skip 対象別分離: skip 有効側は `local_chain_margin`（狭・過剰発火抑制）、skip 無効側は

@@ -81,8 +81,7 @@ pub struct TpeParams {
     /// 提案の start を安価な勾配1回で判定し、近傍の既知斜面と勾配方向が一致（cos>`skip_cos`）＝同一 basin なら
     /// 高価な初期 BFGS（提案あたり全 eval の ~78%）をスキップする。tpe プリセットの律速（冗長 basin への再最適化）を
     /// 削る。スキップ提案は BFGS/チェーン/pool/obs をすべて省く（既知 basin の極小は既に pool/obs に在る）。
-    pub skip_local: bool,
-    /// 局所探索スキップの勾配方向一致閾値（cosine, 既定 0.90＝`qvina_cos` と同値）。高いほど保守的（スキップ少）。
+     /// 局所探索スキップの勾配方向一致閾値（cosine, 既定 0.90）。設定キーは `skip_cos`。高いほど保守的（スキップ少）。
     pub skip_cos: f64,
     /// **局所探索スキップの TORSDOF ゲート閾値**（既定 0=ゲート無し＝`skip_local` を全リガンドに適用で現行とビット
     /// 一致）。`skip_torsdof>0` のとき、スキップは `free_torsions.len() < skip_torsdof` の剛直リガンドに限定し、
@@ -131,7 +130,6 @@ impl Default for TpeParams {
             local_chain_margin: 2.0,
             nonskip_local_chain_margin: 0.0,
             local_chain_scale: 1.0,
-            skip_local: false,
             skip_cos: 0.90,
             skip_torsdof: 0,
             rigid_torsdof: 0,

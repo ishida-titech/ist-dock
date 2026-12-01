@@ -18,7 +18,8 @@
     --clean             実行後に中間ファイル（run.toml / library.toml）を削除（既定: 全て残す）
     --center X Y Z      共有探索ボックス中心（既定: 対象リガンド重心の平均）
     --size S            ボックス一辺（Å, 既定 22.5）
-    --search MODE       探索モード tpe|vina|drift|standard|qvina2（既定 tpe）
+    --search MODE       探索モード tpe|drift|vina（既定 tpe）
+    --skip_local V      局所探索スキップ false|qvina2|tpe_rigid（既定: モード別）
     --n_runs N          1 リガンドあたりの独立 run 数（速度/精度トレード。既定: モード既定）
     --seed S            乱数シード（既定 42, 決定論）
     --prune_threshold T seed エネルギーが T を超えるリガンドをランキングから除外
@@ -69,8 +70,11 @@ def main():
                     help="共有ボックス中心（既定: リガンド重心の平均）")
     ap.add_argument("--size", type=float, default=22.5, help="ボックス一辺 Å（既定 22.5）")
     ap.add_argument("--search", default="tpe",
-                    choices=["tpe", "vina", "drift", "standard", "qvina2"],
-                    help="探索モード（既定 tpe）")
+                    choices=["tpe", "drift", "standard", "vina"],
+                    help="探索モード（既定 tpe。standard は drift の旧称）")
+    ap.add_argument("--skip_local", default=None,
+                    choices=["false", "qvina2", "tpe_rigid"],
+                    help="局所探索スキップ（既定: モード別。tpe=tpe_rigid、drift/vina=false）")
     ap.add_argument("--n_runs", type=int, default=None,
                     help="1 リガンドあたり独立 run 数（既定: モード既定）")
     ap.add_argument("--seed", type=int, default=42, help="乱数シード（既定 42）")
@@ -84,11 +88,16 @@ def main():
                     help="ist-dock バイナリ")
     args = ap.parse_args()
 
-    # drift は CLI 上 standard の別名ではなく既定探索。--search の内部名は standard/vina/qvina2/tpe。
-    # drift = 既定（standard）の直線探索ウォームスタート版なので standard にマップ。
-    search_map = {"drift": "standard", "standard": "standard", "vina": "vina",
-                  "qvina2": "qvina2", "tpe": "tpe"}
-    search = search_map[args.search]
+    # 探索モードは tpe/drift/vina の 3 つ。standard は drift の旧称（ist-dock が別名で受理）。
+    # 局所探索スキップはモードではなく skip_local が持つ（旧 qvina2 = drift/vina + skip_local="qvina2"）。
+    search = "drift" if args.search == "standard" else args.search
+    # skip_local は false（真偽値）か方式名（文字列）。未指定ならモード別の既定に任せて書かない。
+    if args.skip_local is None:
+        skip_local_line = []
+    elif args.skip_local == "false":
+        skip_local_line = ["skip_local = false"]
+    else:
+        skip_local_line = [f'skip_local = "{args.skip_local}"']
 
     receptor = args.receptor.resolve()
     if not receptor.is_file():
@@ -138,6 +147,7 @@ def main():
         "[run]",
         f"seed = {args.seed}",
         f'search = "{search}"',
+        *skip_local_line,
         'scoring = "grid"',
     ]
     if args.n_runs is not None:

@@ -4,7 +4,7 @@
 
 Scores match `vina --score_only` to within `<1e-2`. Every run is **bit-for-bit reproducible** for a given seed.
 
-> Status: research software, `v1.0.3`. Full manual: `MANUAL.md` (written in Japanese).
+> Status: research software, `v1.1.0`. Full manual: `MANUAL.md` (written in Japanese).
 
 ---
 
@@ -89,9 +89,18 @@ Each mode has its own defaults for `n_runs` (independent search runs) and `n_poo
 |---|---|---|---|
 | `tpe` *(default)* | **1** | **40** | Shared-observation Tree-structured Parzen Estimator. |
 | `drift` | **60** | 20 | Deterministic drift-chain ILS (best-of-60). |
-| `drift_qvina2` | **60** | 20 | Drift chain + local-search skip (IST-specific). |
-| `qvina2` | **8** | 20 | Faithful QuickVina2 (Vina MC + skip, `exhaustiveness=8`). |
 | `vina` | **8** | 20 | Faithful AutoDock Vina Monte-Carlo. |
+
+### Local-search skip (`--skip-local`, or the config `skip_local` field)
+
+Skipping a local optimization whose start point points into an already-known basin
+(the QuickVina2 idea) is set separately from the search mode:
+
+| Value | Meaning |
+|---|---|
+| `false` | Never skip. Default for `drift` and `vina`. |
+| `"qvina2"` | Skip on every ligand. Works with any search mode. |
+| `"tpe_rigid"` | Skip only on ligands below `tpe_skip_torsdof` free torsions. `tpe` only, and its default. |
 
 See `MANUAL.md` §3 for the three retention caps and every other `[run]` key.
 

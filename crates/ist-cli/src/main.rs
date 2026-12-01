@@ -77,14 +77,18 @@ enum Command {
         /// Diagnostic: skip the global search and only locally minimize the input pose (measures the local optimizer alone).
         #[arg(long)]
         local_only: bool,
-        /// Only for search=qvina2: gradient-direction agreement threshold (cos) that gates local-search skipping.
-        /// Higher = more conservative (slower, more accurate); lower = more aggressive. Default: config qvina_cos (0.90).
-        /// Minor/advanced option; hidden from --help.
-        #[arg(long, hide = true)]
-        qvina_cos: Option<f64>,
-        /// Search algorithm: tpe (default) | drift | drift_qvina2 | qvina2 | vina. See MANUAL.md for details.
+        /// Gradient-direction agreement threshold (cos) that gates local-search skipping, for every
+        /// search mode. Higher = more conservative (fewer skips); lower = more aggressive.
+        /// Default: config `skip_cos` (0.90). Minor/advanced option; hidden from --help.
+        #[arg(long, alias = "qvina-cos", hide = true)]
+        skip_cos: Option<f64>,
+        /// Search algorithm: tpe (default) | drift | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
+        /// Local-search skipping: false | qvina2 (every ligand) | tpe_rigid (rigid ligands only, tpe).
+        /// Overrides the config `skip_local`. Default: tpe_rigid for tpe, false otherwise.
+        #[arg(long, value_parser = parse_skip_local)]
+        skip_local: Option<config::SkipLocal>,
         /// How the final pose is chosen: polish (default) clusters the merge candidates first and
         /// polishes only the survivors, then re-ranks by the exact energy; vina polishes every
         /// candidate first, then clusters and ranks by the exact inter+intra (AutoDock Vina's
@@ -124,9 +128,13 @@ enum Command {
         /// Pin worker threads to physical cores for stabler timing (Linux only; no-op elsewhere).
         #[arg(long)]
         pin_threads: bool,
-        /// Search algorithm: tpe (default) | drift | drift_qvina2 | qvina2 | vina. See MANUAL.md for details.
+        /// Search algorithm: tpe (default) | drift | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
+        /// Local-search skipping: false | qvina2 (every ligand) | tpe_rigid (rigid ligands only, tpe).
+        /// Overrides the config `skip_local`. Default: tpe_rigid for tpe, false otherwise.
+        #[arg(long, value_parser = parse_skip_local)]
+        skip_local: Option<config::SkipLocal>,
         /// How the seed's final pose is chosen: polish (default) clusters the merge candidates
         /// first and polishes only the survivors, then re-ranks by the exact energy; vina polishes
         /// every candidate first, then clusters and ranks by the exact inter+intra (AutoDock Vina's
@@ -178,14 +186,15 @@ fn main() -> Result<()> {
             config,
             out,
             local_only,
-            qvina_cos,
+            skip_cos,
             search,
+            skip_local,
             ranking,
             seed,
             trace,
         } => cmd_dock(
-            &receptor, &ligand, native.as_deref(), &config, out.as_deref(), local_only, qvina_cos,
-            search, ranking, seed, trace,
+            &receptor, &ligand, native.as_deref(), &config, out.as_deref(), local_only, skip_cos,
+            search, skip_local, ranking, seed, trace,
         ),
         Command::Screen {
             receptor,
@@ -196,6 +205,7 @@ fn main() -> Result<()> {
             top,
             pin_threads,
             search,
+            skip_local,
             ranking,
         } => cmd_screen(
             &receptor,
@@ -206,6 +216,7 @@ fn main() -> Result<()> {
             top,
             pin_threads,
             search,
+            skip_local,
             ranking,
         ),
         Command::Pack { manifest, out } => cmd_pack(&manifest, &out),
@@ -237,18 +248,32 @@ fn print_molecules(receptor: &std::path::Path, receptor_atoms: usize, ligand: &s
     println!("Ligand   : {}  ({ligand_atoms} atoms scored)", file_base(ligand));
 }
 
-/// `--search` の値をパースする（tpe|drift|drift_qvina2|qvina2|vina）。`tpe` が既定。`standard` は
-/// `drift` の旧称（後方互換で受理）。詳細は MANUAL 参照。
+/// `--search` の値をパースする（tpe|drift|vina）。`tpe` が既定。`standard` は `drift` の
+/// 旧称（後方互換で受理）。廃止した `drift_qvina2`/`qvina2` は移行先を示すエラーにする。
+/// 詳細は MANUAL 参照。
 fn parse_search_mode(s: &str) -> Result<config::SearchMode, String> {
     match s.to_ascii_lowercase().as_str() {
         "tpe" => Ok(config::SearchMode::Tpe),
         "drift" | "standard" => Ok(config::SearchMode::Drift),
-        "drift_qvina2" | "driftqvina2" => Ok(config::SearchMode::DriftQvina2),
-        "qvina2" => Ok(config::SearchMode::Qvina2),
         "vina" => Ok(config::SearchMode::Vina),
-        other => Err(format!(
-            "unknown search mode '{other}' (tpe|drift|drift_qvina2|qvina2|vina)"
-        )),
+        // 旧モード名は廃止。局所探索スキップは `skip_local` が持つ。
+        "drift_qvina2" | "driftqvina2" => Err(
+            "search mode 'drift_qvina2' was removed: use --search drift --skip-local qvina2"
+                .to_string(),
+        ),
+        "qvina2" => Err(
+            "search mode 'qvina2' was removed: use --search vina --skip-local qvina2".to_string(),
+        ),
+        other => Err(format!("unknown search mode '{other}' (tpe|drift|vina)")),
+    }
+}
+
+/// 局所探索スキップの表示ラベル（実効値を起動時に出すため）。
+fn skip_local_banner(v: config::SkipLocal) -> &'static str {
+    match v {
+        config::SkipLocal::Off => "false (no skipping)",
+        config::SkipLocal::Qvina2 => "qvina2 (skip on every ligand)",
+        config::SkipLocal::TpeRigid => "tpe_rigid (skip on rigid ligands only; tpe)",
     }
 }
 
@@ -257,8 +282,6 @@ fn search_mode_label(kind: SearchKind) -> &'static str {
     match kind {
         SearchKind::Tpe => "TPE",
         SearchKind::Drift => "Drift",
-        SearchKind::DriftQvina2 => "DriftQvina2",
-        SearchKind::Qvina2 => "Qvina2",
         SearchKind::Vina => "Vina",
     }
 }
@@ -267,15 +290,13 @@ fn search_mode_label(kind: SearchKind) -> &'static str {
 fn search_kind(m: config::SearchMode) -> SearchKind {
     match m {
         config::SearchMode::Drift => SearchKind::Drift,
-        config::SearchMode::DriftQvina2 => SearchKind::DriftQvina2,
-        config::SearchMode::Qvina2 => SearchKind::Qvina2,
         config::SearchMode::Vina => SearchKind::Vina,
         config::SearchMode::Tpe => SearchKind::Tpe,
     }
 }
 
-/// `[run]` config から `SearchParams` を構築する（dock・screen 共通）。`qvina_cos_override` は
-/// CLI `--qvina-cos`（dock のみ。screen は `None`）。`uniform_start` は grid バックエンドで true。
+/// `[run]` config から `SearchParams` を構築する（dock・screen 共通）。`skip_cos_override` は
+/// CLI `--skip-cos`（dock のみ。screen は `None`）。`uniform_start` は grid バックエンドで true。
 ///
 /// **tpe（既定モード）の CLI プリセット**（dock/screen 共通, n_runs=1。config で `tpe_*` を明示すると上書き）。
 /// 素の共有 TPE に以下を重畳し、標準 Astex85×10seed で Vina exh=8 に肉薄（68.8% vs 70.8%）を eval 20×・wall ~9×
@@ -317,6 +338,18 @@ fn ranking_tag(r: config::Ranking) -> &'static str {
 
 /// `--ranking` の値を解釈する。綴りは `polish` と `vina` の 2 つだけで**別名は無い**。
 /// 過去に使った綴りは撥ねるが、取り違えを防ぐため「改名した」と「削除した」を区別して返す。
+/// `--skip-local` の値（config の `skip_local` と同じ綴り）。
+fn parse_skip_local(s: &str) -> Result<config::SkipLocal, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "false" | "off" | "none" => Ok(config::SkipLocal::Off),
+        "qvina2" => Ok(config::SkipLocal::Qvina2),
+        "tpe_rigid" | "tperigid" => Ok(config::SkipLocal::TpeRigid),
+        other => Err(format!(
+            "unknown skip_local '{other}' (false|qvina2|tpe_rigid)"
+        )),
+    }
+}
+
 fn parse_ranking(s: &str) -> Result<config::Ranking, String> {
     match s.to_ascii_lowercase().as_str() {
         "polish" => Ok(config::Ranking::Polish),
@@ -347,11 +380,25 @@ fn build_search_params(
     center: Vec3,
     size: Vec3,
     mode: config::SearchMode,
-    qvina_cos_override: Option<f64>,
+    skip_cos_override: Option<f64>,
+    skip_local_override: Option<config::SkipLocal>,
     uniform_start: bool,
     ranking_override: Option<config::Ranking>,
 ) -> SearchParams {
     let n_runs = run.resolve_n_runs(mode);
+    // 局所探索スキップの閾値は全モード共通の 1 キー。CLI `--skip-cos` が config `skip_cos` を上書きする。
+    let skip_cos = skip_cos_override.unwrap_or(run.skip_cos);
+    // スキップ方式は探索モードから独立した 1 キー。旧モード名・旧キーもここで解決する。
+    let skip_local = skip_local_override.unwrap_or_else(|| run.resolve_skip_local(mode));
+    // `tpe_rigid` は tpe 専用（剛直ゲートは tpe の提案段にしか無い）。黙って無視すると
+    // 測定条件を誤認するのでエラーにする。
+    if skip_local == config::SkipLocal::TpeRigid && mode != config::SearchMode::Tpe {
+        eprintln!(
+            "error: skip_local = \"tpe_rigid\" requires search = \"tpe\" (got {mode:?}); \
+             use \"qvina2\" to skip on every ligand"
+        );
+        std::process::exit(2);
+    }
     // 旧設定 rank_by_objective と新設定 rank_key が食い違う場合、rank_key を優先する。
     // 黙って片方を無視すると測定条件を誤認するので警告する。
     if run.rank_by_objective && matches!(run.rank_key, Some(k) if k != config::RankKey::Objective) {
@@ -409,7 +456,8 @@ fn build_search_params(
         rank_key: run.resolve_rank_key(),
         ranking: ranking_override.unwrap_or(run.ranking),
         kind: search_kind(mode),
-        qvina_cos: qvina_cos_override.unwrap_or(run.qvina_cos),
+        skip_cos,
+        skip_local,
         hunt_cap: run.hunt_cap,
         // TPE ハイパーパラメータ。既定は TPEvina 準拠、EI 候補数と warmup 割合は config で上書き可（opt-in）。
         tpe: {
@@ -422,8 +470,8 @@ fn build_search_params(
                 t.local_chain_margin = TPE_MARGIN;
                 t.nonskip_local_chain_margin = TPE_NONSKIP_MARGIN;
                 t.local_chain_scale = TPE_SCALE;
-                t.skip_local = true;
                 t.skip_torsdof = TPE_SKIP_TORSDOF;
+                t.skip_cos = skip_cos;
                 t.rigid_torsdof = TPE_RIGID_TORSDOF;
                 t.rigid_local_chain = TPE_RIGID_LOCAL_CHAIN;
                 t.rigid_step_scale = TPE_RIGID_STEP_SCALE;
@@ -468,12 +516,6 @@ fn build_search_params(
             if let Some(v) = run.tpe_local_chain_scale {
                 t.local_chain_scale = v;
             }
-            if let Some(v) = run.tpe_skip_local {
-                t.skip_local = v;
-            }
-            if let Some(v) = run.tpe_skip_cos {
-                t.skip_cos = v;
-            }
             if let Some(v) = run.tpe_skip_torsdof {
                 t.skip_torsdof = v;
             }
@@ -507,7 +549,7 @@ fn build_search_params(
 fn warn_vina_exhaustiveness(kind: SearchKind, n_runs: usize) {
     const VINA_DEFAULT_EXHAUSTIVENESS: usize = 8;
     // vina と本来の qvina2（vina 基盤）は n_runs を exhaustiveness として使う。
-    if matches!(kind, SearchKind::Vina | SearchKind::Qvina2) && n_runs > 2 * VINA_DEFAULT_EXHAUSTIVENESS {
+    if kind == SearchKind::Vina && n_runs > 2 * VINA_DEFAULT_EXHAUSTIVENESS {
         eprintln!(
             "warning: vina/qvina2 mode uses n_runs as exhaustiveness (AutoDock Vina default=8). \
              n_runs={n_runs} costs about {:.1}x of exh=8. For a fair comparison n_runs=8 is recommended.",
@@ -561,6 +603,7 @@ fn cmd_screen(
     top: usize,
     pin_threads: bool,
     search: Option<config::SearchMode>,
+    skip_local_override: Option<config::SkipLocal>,
     ranking: Option<config::Ranking>,
 ) -> Result<()> {
     setup_thread_pinning(pin_threads);
@@ -587,7 +630,9 @@ fn cmd_screen(
     let params = ScreenParams {
         center,
         size,
-        search: build_search_params(&cfg.run, center, size, mode, None, use_grid, ranking),
+        search: build_search_params(
+            &cfg.run, center, size, mode, None, skip_local_override, use_grid, ranking,
+        ),
         prune_threshold: cfg.screen.prune_threshold,
         local_iters: cfg.screen.local_iters,
         use_grid,
@@ -610,6 +655,7 @@ fn cmd_screen(
     println!("{:<30} : {}", "Search mode", search_mode_label(params.search.kind));
     // seed のポーズ選択規約。**既定でも必ず出す。** ログだけで測定条件を判別できるようにする。
     // 子分子は core 重ね合わせ＋局所最適化で、最終候補の選択段を通らないので影響しない。
+    println!("{:<30} : {}", "Local-search skip", skip_local_banner(params.search.skip_local));
     println!("{:<30} : {}", "Pose ranking (seed)", ranking_banner(params.search.ranking));
     println!("{:<30} : {:?}", "Scoring backend", cfg.run.scoring);
     println!("{:<30} : {:.3}, {:.3}, {:.3}", "Search box center (x,y,z)", c[0], c[1], c[2]);
@@ -693,8 +739,9 @@ fn cmd_dock(
     config_path: &PathBuf,
     out: Option<&std::path::Path>,
     local_only: bool,
-    qvina_cos: Option<f64>,
+    skip_cos: Option<f64>,
     search: Option<config::SearchMode>,
+    skip_local_override: Option<config::SkipLocal>,
     ranking: Option<config::Ranking>,
     seed: Option<u64>,
     trace: Option<PathBuf>,
@@ -768,7 +815,9 @@ fn cmd_dock(
     };
 
     let mut params =
-        build_search_params(&cfg.run, center, size, mode, qvina_cos, use_grid, ranking);
+        build_search_params(
+            &cfg.run, center, size, mode, skip_cos, skip_local_override, use_grid, ranking,
+        );
     warn_vina_exhaustiveness(params.kind, params.n_runs);
     // 診断トレース（--trace）: 全探索モード対応。--local-only は別経路（大域探索なし）のため無効。
     if let Some(path) = trace {
@@ -838,6 +887,7 @@ fn cmd_dock(
         );
     }
     // 最終候補の選び方。**既定でも必ず出す。** ログだけで判別できるようにする。
+    println!("{:<30} : {}", "Local-search skip", skip_local_banner(params.skip_local));
     println!("{:<30} : {}", "Pose ranking", ranking_banner(params.ranking));
     // 順位キー。**既定でも必ず出す。**
     println!(

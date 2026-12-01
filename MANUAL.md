@@ -56,7 +56,7 @@ v3 非対応の旧 CPU では動かないため、既定ビルドは portable ba
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.0.3 (git <build hash>)
+# IST-Dock  v1.1.0 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -105,16 +105,17 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 | `--native <PDBQT>` | 同一リガンドの参照（native/結晶）ポーズ。**指定時のみ**各モードに `rmsd_to_native` を出力（再ドッキング検証用）。原子数が入力と一致しないとエラー。 |
 | `-o, --out` | 出力ポーズ PDBQT（既定: `<ligand>_ist_out.pdbqt`）。 |
 | `--local-only` | 診断用。大域探索せず入力ポーズから局所最適化のみ。 |
-| `--search <tpe\|drift\|drift_qvina2\|qvina2\|vina>` | 探索アルゴリズムを上書き（config `search` より優先）。**`tpe`=既定**（共有 TPE＋局所チェーン＋局所探索スキップ＋剛直軽量化の低予算プリセット, n_runs=1。dock/screen 共通）/ `drift`=ドリフト鎖（旧称 `standard`, 後方互換で受理）/ `drift_qvina2`=ドリフト鎖＋局所探索スキップ（ist 独自, n_runs=60）/ `qvina2`=**本来の QuickVina2 相当**（Vina 忠実 MC＋スキップ, exhaustiveness=8）/ `vina`=Vina 忠実 MC（毎ステップ収束 BFGS）。 |
+| `--search <tpe\|drift\|vina>` | 探索アルゴリズムを上書き（config `search` より優先）。**`tpe`=既定**（共有 TPE の低予算プリセット, n_runs=1。dock/screen 共通）/ `drift`=ドリフト鎖 ILS（旧称 `standard`, 後方互換で受理）/ `vina`=Vina 忠実 MC。 |
+| `--skip-local <false\|qvina2\|tpe_rigid>` | 局所探索スキップの方式を上書き（config `skip_local` より優先）。`false`=しない / `qvina2`=全リガンド / `tpe_rigid`=剛直リガンドのみ（`tpe` 専用）。 |
 | `--trace <TSV>` | **診断用**: 探索の全ステップを TSV 出力（全モード対応, §2.2.1）。探索結果には無影響・決定論維持。`--local-only` では無効。 |
-| `--qvina-cos <f64>` | `search="qvina2"` 時の勾配方向一致閾値（cos）を上書き。高い=保守的(速度↓精度↑)、低い=攻める(速度↑精度↓)。省略時は config `qvina_cos`（既定 0.90）。**マイナーオプションのため `--help` には非表示**（機能は有効）。 |
+| `--skip-cos <f64>` | 局所探索スキップの勾配方向一致閾値（cos）を上書き。**全探索モード共通**。高い=保守的（スキップ少）、低い=攻める（スキップ多）。省略時は config `skip_cos`（既定 0.90）。旧名 `--qvina-cos` も受理。**マイナーオプションのため `--help` には非表示**（機能は有効）。 |
 
 出力（stdout）例:
 
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.0.3 (git <build hash>)
+# IST-Dock  v1.1.0 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (1920 atoms scored)
 Ligand   : ligand.pdbqt  (18 atoms scored)
@@ -197,7 +198,7 @@ Output poses                   : out.pdbqt
 | `pos_x/y/z` | 汎用 | リガンド root 重心の**絶対**座標（Å）。 |
 | `rot_x/y/z` | 汎用 | **絶対**配向（scaled-axis, rad）。 |
 | `torsions` | 汎用 | free torsion の**絶対**角（rad, `;` 区切り）。並び順はヘッダの `# TORSION k ...` に対応（下記）。 |
-| `phase` | 依存 | 生成源。MC(`drift`/`drift_qvina2`/`qvina2`/`vina`)=`start`/`mutate`/`skip`/`bfgs`、TPE=`warmup`/`model`/`coverage`/`skip`/`bfgs`/`chain`。`skip` は局所最適化を省いた提案、`chain` は追加探索の各歩。 |
+| `phase` | 依存 | 生成源。MC(`drift`/`vina`)=`start`/`mutate`/`skip`/`bfgs`、TPE=`warmup`/`model`/`coverage`/`skip`/`bfgs`/`chain`。`skip` は局所最適化を省いた候補、`chain` は追加探索の各歩。 |
 | `greater_active` | 依存 | TPE `model` 行のみ 0/1（1=g(x) 活性＝観測 27 個以上で exploration 有効）。他は `-`。 |
 | `accepted` | 依存 | MC `bfgs` 行のみ Metropolis 受理 0/1。他は `-`。 |
 
@@ -287,7 +288,8 @@ python3 tools/ist_screening.py <receptor.pdbqt> <ligand_dir> \
 | `--clean` | off（保持） | **指定時のみ**中間ファイル（`run.toml`/`library.toml`）を削除。ランキング TSV は常に残す。 |
 | `--center X Y Z` | リガンド重心の平均 | 共有ボックス中心。省略時は対象リガンド群の重心平均を自動採用。 |
 | `--size S` | 22.5 | ボックス一辺（Å）。 |
-| `--search MODE` | `tpe` | 探索モード（`tpe`/`drift`/`drift_qvina2`/`qvina2`/`vina`）。 |
+| `--search MODE` | `tpe` | 探索モード（`tpe`/`drift`/`vina`）。 |
+| `--skip_local V` | モード別 | 局所探索スキップ（`false`/`qvina2`/`tpe_rigid`）。 |
 | `--n_runs N` | モード既定 | 1 リガンドあたり独立 run 数（速度/精度トレード）。 |
 | `--prune_threshold T` | `1e9`（全件出力） | seed エネルギー > T を除外。ヒットのみ欲しければ `0.0` 等。 |
 | `--workdir` / `--out` / `--bin` | `./ist_screening_out` / `<workdir>/ranking.tsv` / `target/release/ist-dock` | 中間・出力・バイナリのパス。 |
@@ -328,7 +330,7 @@ size   = [20.0, 20.0, 20.0]      # ボックス寸法 [x,y,z] Å（必須）
 
 [run]
 seed     = 42
-n_runs   = 8                     # 省略可（未指定ならモード別既定: tpe=1, vina/qvina2=8, drift/drift_qvina2=60）
+n_runs   = 8                     # 省略可（未指定ならモード別既定: tpe=1, vina=8, drift=60）
 scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32) で精度トレードオフあり
 ```
 
@@ -337,12 +339,13 @@ scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32
 | キー | 既定 | 説明 |
 |---|---|---|
 | `seed` | 42 | 乱数シード（決定論）。 |
-| `n_runs` | モード別（下記） | 独立 run 数（網羅性）。**未指定時の既定は探索モードで変わる**: `tpe`=1（dock/screen 共通・局所チェーンで restart 代替）、`vina`/`qvina2`=8、`drift`/`drift_qvina2`=60。`vina`・本来の `qvina2` の n_runs は AutoDock Vina の exhaustiveness に対応（Vina 既定=8）。`drift`/`drift_qvina2` は軽い run の best-of-N なので既定 60。明示指定すればモードに依らずその値を使う（vina で大きな値を指定すると Vina の n_runs/8 倍遅くなる）。**tpe は局所チェーンで restart を代替するため n_runs が小さい**。より網羅的に探索したいなら config で `n_runs` を上げる。 |
+| `n_runs` | モード別（下記） | 独立 run 数（網羅性）。**未指定時の既定は探索モードで変わる**: `tpe`=1（dock/screen 共通・局所チェーンで restart 代替）、`vina`=8、`drift`=60。`vina` の n_runs は AutoDock Vina の exhaustiveness に対応（Vina 既定=8）。`drift` は軽い run の best-of-N なので既定 60。明示指定すればモードに依らずその値を使う（vina で大きな値を指定すると Vina の n_runs/8 倍遅くなる）。**tpe は局所チェーンで restart を代替するため n_runs が小さい**。より網羅的に探索したいなら config で `n_runs` を上げる。 |
 | `n_steps` | 0 | per-run の MC ステップ数。**0=自動**（可動原子数×torsion 上限で算出）。 |
 | `scoring` | `"grid"` | 探索の分子間評価。`"grid"`=Vina グリッド補間（高速・**既定**）/ `"direct"`=直接原子間(SIMD)。 |
 | `grid_margin` | 2.0 | grid 探索ボックスの余白（Å）。探索中に原子が箱外へはみ出しても正しいグリッド値を引く緩衝。小さいほど**構築が速く省メモリ**だが、箱の境界近傍に最適ポーズがある系では結果が悪化しうる。環境変数 `IST_GRID_MARGIN` で更に上書き可（デバッグ用）。 |
-| `search` | `"tpe"` | 探索モード。**`"tpe"`=既定**（共有 TPE の低予算プリセット, n_runs=1+局所チェーン＋スキップ＋剛直軽量化, dock/screen 共通。下記）/ `"drift"`=ドリフト鎖 ILS（旧称 standard・決定論・高速）/ `"drift_qvina2"`=ドリフト鎖＋局所探索スキップ（ist 独自, n_runs=60）/ `"qvina2"`=**本来の QuickVina2 相当**（Vina 忠実 MC＋局所探索スキップ, exhaustiveness=8）/ `"vina"`=Vina 忠実 MC（毎ステップ収束 BFGS）。`--search` で上書き可。 |
-| `qvina_cos` | 0.90 | `drift_qvina2`/`qvina2` の勾配方向一致閾値（cos）。低いほどスキップ多＝速度↑精度↓。`--qvina-cos` で上書き可。 |
+| `search` | `"tpe"` | 探索モード。**`"tpe"`=既定**（共有 TPE の低予算プリセット, n_runs=1。下記）/ `"drift"`=ドリフト鎖 ILS（旧称 `standard`・決定論・高速）/ `"vina"`=Vina 忠実 MC（毎ステップ収束 BFGS）。`--search` で上書き可。**局所探索スキップはモードではなく `skip_local` が持つ**。 |
+| `skip_local` | モード別 | **局所探索スキップの方式。探索モードとは独立**。`false`=しない / `"qvina2"`=QuickVina2 由来のスキップを**全リガンド**に適用 / `"tpe_rigid"`=それを**剛直なリガンドに限って**適用（自由 torsion 数 < `tpe_skip_torsdof`）＝**`tpe` 専用**。未指定の既定は `tpe`=`"tpe_rigid"`、`drift`/`vina`=`false`。`--skip-local` で上書き可。`true` はどちらを指すか決まらないのでエラーにする。 |
+| `skip_cos` | 0.90 | **局所探索スキップの勾配方向一致閾値（cos）。全探索モード共通**。候補点の勾配が近傍の既知斜面と同じ向き（cos > この値）なら同一 basin と判断して局所最適化を省く。低いほどスキップが多い。`--skip-cos` で上書き可。 |
 | `hunt_cap` | 10.0 | 探索中の正エネルギー上限（Vina curl）。激突ポーズの暴走を抑え深い極小へ抜けやすくする。`1e9` で無効化。polish は常に無効（authentic）。 |
 | `chain_iters` | **35** | ILS 各ステップの局所最適化反復。 |
 | `polish_iters` | 20 | 代表ポーズの最終厳密 f64 精密化反復。 |
@@ -379,7 +382,7 @@ Mode defaults applied          : n_runs = 1, n_pool_modes = 40
 
 `config.rs` の `mode_defaults`:
 
-| キー | `tpe` | `drift` / `drift_qvina2` | `vina` / `qvina2` | 全モード共通 |
+| キー | `tpe` | `drift` | `vina` | 全モード共通 |
 |---|---|---|---|---|
 | `n_runs` | **1** | **60** | **8** | （モード別のみ） |
 | `n_pool_modes` | **40** | 20 | 20 | 20 |
@@ -470,9 +473,7 @@ REMARK IST RANKING: polish
 | `tpe_local_chain_scale` | 0.75 | 追加探索 1 歩の変異幅（<1.0 で縮小）。 |
 | `tpe_local_chain_margin` | 2.0 | 追加探索に入るエネルギー幅（kcal/mol）。スキップ有効なリガンドに適用。 |
 | `tpe_nonskip_local_chain_margin` | 4.0 | 同、スキップ無効なリガンドに適用。 |
-| `tpe_skip_local` | `true` | 開始点の勾配が近傍の過去提案と同じ向き（余弦 > `tpe_skip_cos`）なら、その提案の局所最適化・追加探索・ポーズ保持・観測記録を省く。 |
-| `tpe_skip_cos` | 0.90 | 上の判定閾値。高いほどスキップが少ない。 |
-| `tpe_skip_torsdof` | 7 | スキップを `free_torsions.len() <` この値のリガンドに限定。`0` で全リガンド。 |
+| `tpe_skip_torsdof` | 7 | `skip_local = "tpe_rigid"` のとき、スキップを自由ねじれ数がこの値未満のリガンドに限定。`0` で全リガンド。 |
 | `tpe_rigid_torsdof` | 6 | この値未満の自由度を「剛直」とみなす（下 3 項の適用対象）。 |
 | `tpe_rigid_local_chain` | 8 | 剛直リガンドの追加探索の歩数。 |
 | `tpe_rigid_step_scale` / `tpe_rigid_step_per_tors` | 0.7 / 0.05 | 剛直リガンドの `n_steps` を `min(1, scale + per_tors·T)` 倍に縮小（T = 自由 torsion 数）。 |
@@ -482,7 +483,7 @@ REMARK IST RANKING: polish
 | `chain_iters` | 35 | 1 提案あたりの局所最適化反復。 |
 
 上の既定値は CLI 層のプリセットである。ライブラリ既定（`TpeParams::default`）は
-`tpe_local_chain=0` かつ `tpe_skip_local=false` で、剛直向けの縮小も無効。
+`tpe_local_chain=0` で追加探索を行わず、剛直向けの縮小も無効。
 
 より網羅的に探索したいときは `n_runs` を増やす（増やすと実行時間はほぼ線形に増える）:
 
