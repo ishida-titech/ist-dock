@@ -36,21 +36,12 @@ cargo build --release
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
-**効果は workload・CPU 依存（本機 = 80 コア Xeon での実測）**:
-- **grid（既定・推奨、`scoring="grid"`）**: **AVX2 で速くなり、かつ出力ビット一致**。グリッド構築が
-  スキャッタ＋`f64x4` SIMD 化されており AVX2 で本来のレーン幅で回る（グリッド床 ~2.9×、全 dock −10〜16%）。
-  加算は f64 なので**スコア/RMSD は非 AVX2 とビット完全一致**（Astex 全85×3seed の 255×3 サンプルで確認,
-  `docs/results.202607092101`）＝**精度トレードオフなしで速くなる**。**grid 経路では AVX2 有効化を推奨**。
-  - ただし v3 非対応の**旧 CPU では動かない**ため、既定ビルド（無効）は portable・決定論のまま据え置く。
-- **単発 dock（`scoring="direct"`・SIMD f32 経路）**: ~5%。**こちらは精度トレードオフあり** — f32 FMA の丸め差で
-  affinity がわずかに変化（−12.4797→−12.4750）、borderline 標的が反転しうる（フル DUD-E で net −7/222）。
-- per-op の native ゲインは多コアで多数の run/クラスタを並列実行するとスケジューリングに希釈される。
-  **少コア・レイテンシ律速の単発 dock ほど効きやすい**。
+**出力が変わるかどうかはスコアリング経路で違う**:
+- **`scoring="grid"`（既定）**: AVX2 でも**スコア/RMSD は非 AVX2 とビット完全一致**。出力を変えずに速くなる。
+- **`scoring="direct"`**: f32 の丸め差で**出力が変わりうる**。異機種間のビット一致も崩れる。
 
-**まとめ**: **grid 経路は AVX2 で「速く・ビット一致」＝有効化推奨**。direct/f32 経路のみ codegen 依存の丸め差で
-結果が変わり異機種間ビット一致が崩れる（accuracy トレードオフ）。既定ビルド（無効時）は従来どおり baseline
-x86-64・厳密 f64・決定論的。有効化した `.cargo/config.toml` は gitignore 済み。詳細は
-`.cargo/config.toml.example` のコメント参照。
+v3 非対応の旧 CPU では動かないため、既定ビルドは portable baseline x86-64・厳密 f64・決定論のまま。
+有効化した `.cargo/config.toml` は gitignore 済み。
 
 ---
 
@@ -193,10 +184,10 @@ Output poses                   : out.pdbqt
 - 出力 PDBQT は **マルチモデル**（`MODEL n` / `ENDMDL`、Vina 流）。mode 1 が最良。
 
 #### 2.2.1 探索トレース `--trace`（診断用・全モード対応）
-`--trace <TSV>` で探索の**全ステップ**を TSV 出力する（`drift`/`drift_qvina2`/`qvina2`/`vina`/`tpe` 全モード）。各ステップに
-**生成点（BFGS 前）と `bfgs`（最適化後）の 2 行**。探索結果・決定論には無影響（トレースのエネルギー評価は別
-カウンタ・rng 不消費で、有無でスコアはビット一致）。`--local-only` では無効。列は**汎用情報→アルゴリズム依存情報**
-の順:
+`--trace <TSV>` で探索の全ステップを TSV 出力する（全モード）。1 ステップに複数行出る
+（生成点・局所最適化後など、`phase` 列で区別）。**探索結果には影響しない**（トレースの
+エネルギー評価は別カウンタで rng も消費しないので、有無でスコアはビット一致）。
+`--local-only` では無効。列:
 
 | 列 | 区分 | 意味 |
 |---|---|---|
@@ -206,14 +197,9 @@ Output poses                   : out.pdbqt
 | `pos_x/y/z` | 汎用 | リガンド root 重心の**絶対**座標（Å）。 |
 | `rot_x/y/z` | 汎用 | **絶対**配向（scaled-axis, rad）。 |
 | `torsions` | 汎用 | free torsion の**絶対**角（rad, `;` 区切り）。並び順はヘッダの `# TORSION k ...` に対応（下記）。 |
-| `phase` | 依存 | 生成源。MC(`drift`/`drift_qvina2`/`qvina2`/`vina`)=`start`/`mutate`/`skip`/`bfgs`、TPE=`warmup`/`model`/`coverage`/`bfgs`。 |
+| `phase` | 依存 | 生成源。MC(`drift`/`drift_qvina2`/`qvina2`/`vina`)=`start`/`mutate`/`skip`/`bfgs`、TPE=`warmup`/`model`/`coverage`/`skip`/`bfgs`/`chain`。`skip` は局所最適化を省いた提案、`chain` は追加探索の各歩。 |
 | `greater_active` | 依存 | TPE `model` 行のみ 0/1（1=g(x) 活性＝観測 27 個以上で exploration 有効）。他は `-`。 |
 | `accepted` | 依存 | MC `bfgs` 行のみ Metropolis 受理 0/1。他は `-`。 |
-
-座標は**絶対値**でモード横断比較が可能。用途例: MC の `mutate`（現ポーズの局所変異＝ランダムウォーク）と TPE の
-`model`（Parzen 大域サンプル）で**探索の広さ・動態の違い**を比較、`accepted` で MC の受理率、`greater_active` で
-TPE の exploration 有効性、生成点→`bfgs` の energy 差で BFGS の寄与を可視化できる。
-`awk -F'\t' '$11=="mutate"{...}'` 等で解析。
 
 **探索ボックス（ヘッダ）**: ヘッダに探索ボックスも出力する（絶対座標 `pos_*` の探索範囲＝config `[box]` と同義）:
 ```
@@ -240,9 +226,9 @@ TPE の exploration 有効性、生成点→`bfgs` の energy 差で BFGS の寄
     [--out ranking.tsv] [--poses-out poses.pdbqt --top N] [--pin-threads] [--search MODE]
 ```
 
-単一受容体に対しライブラリ全分子をドッキングする。**共有グリッドを 1 度だけ構築して全分子で再利用**するため、
-`dock` を分子数ぶん繰り返すのと違い、グリッド再構築・受容体パース・プロセス起動が **1 回**で済む（大規模ほど有利）。
-ライブラリは TOML マニフェスト（小・デバッグ）か `pack` 済みバイナリ（`.bin`、大規模・memmap streaming）。共通オプション:
+単一受容体に対しライブラリ全分子をドッキングする。**共有グリッドを 1 度だけ構築して全分子で再利用**する。
+ライブラリは TOML マニフェスト（小規模・デバッグ）か `pack` 済みバイナリ（`.bin`、大規模・memmap streaming）。
+オプション:
 `--search`（dock と同じ。seed 探索に適用）・`--poses-out`（上位 `--top` をマルチモデル PDBQT 出力）・
 `--pin-threads`（ワーカを物理コアへピン留め、Linux）。並列度は `RAYON_NUM_THREADS`。
 
@@ -276,15 +262,14 @@ TPE の exploration 有効性、生成点→`bfgs` の energy 差で BFGS の寄
 マニフェストは `[[cluster]]` に `seed`（`core_atoms` 非空）と `[[cluster.child]]`（seed と 1:1 同順のコア）を持つ
 （§3 の「クラスタライブラリ・マニフェスト」）。`tools/preprocess/build_library.py` で生成する（§5.1）。
 
-> 注意: 子は seed コアへ剛体で重ねる前提。**多様性の高いライブラリ（例 DUD-E）では共通コアの再利用率が低く
-> 利得が限定的**なことがある（評価は `docs/` を参照）。congeneric 最適化シリーズで効果が大きい。
+> 注意: 子は seed コアへ剛体で重ねる前提なので、共通コアを共有しない分子が多いライブラリには向かない。
+> その場合は §2.3.2 の平坦/singleton を使う。
 
 #### 2.3.2 クラスタリングせずそのまま使う場合（平坦/singleton スクリーニング）
 
-**用途**: 多様な化合物を単純に全件ドッキングしたい（クラスタリングするほどでない）場合。各リガンドを
-**1 クラスタ（seed のみ・children なし・`core_atoms` 空＝全自由度ドッキング）** にする。`dock` と**厳密に同一の
-探索・スコア（ビット一致）**でありながら、pocket を書かず `[box]` を共有するのでグリッドは 1 度だけ構築され全
-リガンドで再利用される。
+多様な化合物を全件ドッキングする場合。各リガンドを **1 クラスタ（seed のみ・children なし・
+`core_atoms` 空＝全自由度ドッキング）** にする。`dock` と**ビット一致**の探索・スコアで、
+pocket を書かず `[box]` を共有するのでグリッドは 1 度だけ構築される。
 
 **ヘルパ `tools/ist_screening.py`** が受容体＋リガンドディレクトリからこの singleton ライブラリを生成し `screen`
 を実行する（マニフェストを手書きしなくてよい）:
@@ -302,7 +287,7 @@ python3 tools/ist_screening.py <receptor.pdbqt> <ligand_dir> \
 | `--clean` | off（保持） | **指定時のみ**中間ファイル（`run.toml`/`library.toml`）を削除。ランキング TSV は常に残す。 |
 | `--center X Y Z` | リガンド重心の平均 | 共有ボックス中心。省略時は対象リガンド群の重心平均を自動採用。 |
 | `--size S` | 22.5 | ボックス一辺（Å）。 |
-| `--search MODE` | `tpe` | 探索モード（`tpe`/`drift`/`drift_qvina2`/`qvina2`/`vina`）。既定 `tpe` が低予算プリセット（n_runs=1+局所チェーン＋スキップ＋剛直軽量化）でスクリーニング推奨。 |
+| `--search MODE` | `tpe` | 探索モード（`tpe`/`drift`/`drift_qvina2`/`qvina2`/`vina`）。 |
 | `--n_runs N` | モード既定 | 1 リガンドあたり独立 run 数（速度/精度トレード）。 |
 | `--prune_threshold T` | `1e9`（全件出力） | seed エネルギー > T を除外。ヒットのみ欲しければ `0.0` 等。 |
 | `--workdir` / `--out` / `--bin` | `./ist_screening_out` / `<workdir>/ranking.tsv` / `target/release/ist-dock` | 中間・出力・バイナリのパス。 |
@@ -352,21 +337,21 @@ scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32
 | キー | 既定 | 説明 |
 |---|---|---|
 | `seed` | 42 | 乱数シード（決定論）。 |
-| `n_runs` | モード別（下記） | 独立 run 数（網羅性）。**未指定時の既定は探索モードで変わる**: `tpe`=1（dock/screen 共通・局所チェーンで restart 代替）、`vina`/`qvina2`=8、`drift`/`drift_qvina2`=60。`vina`・本来の `qvina2` の n_runs は AutoDock Vina の exhaustiveness に対応（Vina 既定=8）。`drift`/`drift_qvina2` は軽い run の best-of-N なので既定 60。明示指定すればモードに依らずその値を使う（vina で大きな値を指定すると Vina の n_runs/8 倍遅くなる）。**tpe は局所チェーンで restart を代替し低 n_runs 化**（標準 Astex85×10seed で Vina exh=8 に肉薄しつつ eval 20×・wall ~9× 軽量。`docs/results.202607151422`）。より高精度が要るなら config で `n_runs` を上げる。 |
+| `n_runs` | モード別（下記） | 独立 run 数（網羅性）。**未指定時の既定は探索モードで変わる**: `tpe`=1（dock/screen 共通・局所チェーンで restart 代替）、`vina`/`qvina2`=8、`drift`/`drift_qvina2`=60。`vina`・本来の `qvina2` の n_runs は AutoDock Vina の exhaustiveness に対応（Vina 既定=8）。`drift`/`drift_qvina2` は軽い run の best-of-N なので既定 60。明示指定すればモードに依らずその値を使う（vina で大きな値を指定すると Vina の n_runs/8 倍遅くなる）。**tpe は局所チェーンで restart を代替するため n_runs が小さい**。より網羅的に探索したいなら config で `n_runs` を上げる。 |
 | `n_steps` | 0 | per-run の MC ステップ数。**0=自動**（可動原子数×torsion 上限で算出）。 |
 | `scoring` | `"grid"` | 探索の分子間評価。`"grid"`=Vina グリッド補間（高速・**既定**）/ `"direct"`=直接原子間(SIMD)。 |
-| `grid_margin` | 2.0 | grid 探索ボックスの余白（Å）。探索中に原子が箱外へはみ出しても正しいグリッド値を引く緩衝。小さいほど**構築が速く省メモリ**だが、境界近傍のボーダーライン標的が退行しうる（実測: 0 で一部退行、2 で全標的 RMSD<2Å 中立）。環境変数 `IST_GRID_MARGIN` で更に上書き可（デバッグ用）。 |
+| `grid_margin` | 2.0 | grid 探索ボックスの余白（Å）。探索中に原子が箱外へはみ出しても正しいグリッド値を引く緩衝。小さいほど**構築が速く省メモリ**だが、箱の境界近傍に最適ポーズがある系では結果が悪化しうる。環境変数 `IST_GRID_MARGIN` で更に上書き可（デバッグ用）。 |
 | `search` | `"tpe"` | 探索モード。**`"tpe"`=既定**（共有 TPE の低予算プリセット, n_runs=1+局所チェーン＋スキップ＋剛直軽量化, dock/screen 共通。下記）/ `"drift"`=ドリフト鎖 ILS（旧称 standard・決定論・高速）/ `"drift_qvina2"`=ドリフト鎖＋局所探索スキップ（ist 独自, n_runs=60）/ `"qvina2"`=**本来の QuickVina2 相当**（Vina 忠実 MC＋局所探索スキップ, exhaustiveness=8）/ `"vina"`=Vina 忠実 MC（毎ステップ収束 BFGS）。`--search` で上書き可。 |
 | `qvina_cos` | 0.90 | `drift_qvina2`/`qvina2` の勾配方向一致閾値（cos）。低いほどスキップ多＝速度↑精度↓。`--qvina-cos` で上書き可。 |
 | `hunt_cap` | 10.0 | 探索中の正エネルギー上限（Vina curl）。激突ポーズの暴走を抑え深い極小へ抜けやすくする。`1e9` で無効化。polish は常に無効（authentic）。 |
-| `chain_iters` | **35** | ILS 各ステップの局所最適化反復（浅く保ち基底間をドリフト）。直線探索の warm-start と併せて 35（Astex でエネルギー・RMSD 中立のまま高速化）。 |
+| `chain_iters` | **35** | ILS 各ステップの局所最適化反復。 |
 | `polish_iters` | 20 | 代表ポーズの最終厳密 f64 精密化反復。 |
 | `n_pool_modes` | **モード別**: `tpe`=**40** / 他=**20** | **run 内のプール**に保持する最大ポーズ数（`cluster_insert` の上限）。AutoDock Vina の `num_saved_mins`（= `n_poses`）に対応する枠。**Vina の CLI 既定は 9** なので Vina より広い。`tpe` は `n_runs`=1 でマージ段への供給が 1 プール分しかないため広く取る（根拠は下記「モード別の既定値」）。 |
 | `polish_modes` | **20** | **run 間のマージ**で残す代表モード数（= 厳密 f64 で精密化する件数）。AutoDock Vina の run 間マージ上限（`merge_output_containers` の `max_size = mc.num_saved_mins`）に対応。**Vina の CLI 既定も 9**。 |
 | `n_output_modes` | 9 | **最終出力**する最大モード数（Vina 流マルチモデル）。AutoDock Vina の `--num_modes` に対応。旧名 `n_modes` は alias として読めるが、意味は出力数だけに変わった。 |
 | `cluster_rmsd` | 2.0 | **run 間のマージと最終出力**のポーズ RMSD クラスタリング閾値（Å）。 |
 | `min_rmsd` | 1.0 | **run 内のプール**でポーズを区別する RMSD 閾値（Å）。AutoDock Vina の `min_rmsd` に対応し、既定も同じ。Vina は 2 段で別の基準を使うため分けている。 |
-| `early_stop_patience` | 0 | 早期停止（0=無効）。収束ベース停止はハード標的を退行させうるため opt-in。 |
+| `early_stop_patience` | 0 | 早期停止（0=無効）。収束を基準に打ち切ると難しい系で悪化しうるため opt-in。 |
 | `temp_init` / `temp_final` | 1.0 / 1.0 | Metropolis 温度（既定は固定温度。`init>final` で焼きなまし=opt-in）。 |
 | `intra_14_scale` | 0.0 | リガンド分子内エネルギーで **1-4 ペア**（結合グラフ距離がちょうど 3）に掛ける係数。**0.0 = AutoDock Vina と同じ規則**（1-4 を数えない）。1.0 にすると 1-4 を 1-5 以降と同じ重みで数える。 |
 | `intra_15_scale` | 1.0 | 分子内エネルギーで **1-5 以降のペア**（距離 4 以上）に掛ける係数。**1.0 = AutoDock Vina と同じ。** |
@@ -375,7 +360,7 @@ scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32
 | `torsion_sp2_sp3` | true | `torsion_scale > 0` のとき、sp2-sp3 単結合の規則を使うか。 |
 | `torsion_polish_only` | false | ねじれポテンシャルを最終精密化だけに掛けるか（探索中は掛けない）。 |
 | `ranking` | `polish` | **最終候補の選び方**（畳み込みを polish の前後どちらでやり、どのキーで並べるか）。`polish`=畳み込み → 生き残りを polish → 厳密値で付け直す（**既定**）/ `vina`=全候補を polish → 畳み込み → 厳密 inter+intra で並べる（**AutoDock Vina の規約**、polish 回数が `n_runs × n_pool_modes` 件に増える）。綴りはこの 2 つだけで、**別名は無い**。CLI `--ranking` が優先。`rank_key` は `polish` のときだけ効く。`--search vina` とは無関係。根拠は §3「最終候補の選び方」。 |
-| `rank_key` | `inter` | **最終順位**（出力モードの並べ替え）のキー。`inter`=分子間のみ（既定、Vina の `REMARK VINA RESULT` の基準）/ `inter_intra`=分子間＋分子内（**AutoDock Vina の `poses.sort()` と同じ**）/ `objective`=polish の全目的関数。別名 `inter+intra` / `total` も可。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。`inter_intra` は 1 位が 1/3 の run で入れ替わるが top-1 は落ちる（HOLOGAP tier F −28 run p=0.0203、Astex でも劣る）ので既定は `inter`。 |
+| `rank_key` | `inter` | **最終順位**（出力モードの並べ替え）のキー。`inter`=分子間のみ（既定、Vina の `REMARK VINA RESULT` の基準）/ `inter_intra`=分子間＋分子内（**AutoDock Vina の `poses.sort()` と同じ**）/ `objective`=polish の全目的関数。別名 `inter+intra` / `total` も可。run 内プールの保持キーは変えない（そちらは `rank_by_objective`）。`inter_intra` にすると 1 位のポーズが入れ替わる run が多い。既定は `inter`（Vina の `REMARK VINA RESULT` の基準に合わせる）。 |
 | `rank_by_objective` | false | 候補の保持と最終順位を**全目的関数**（分子間＋箱の罰則＋分子内＋ねじれ）で付けるか。**既定 false** は AutoDock Vina と同じで、最終順位は分子間だけで付ける。 |
 | `metal_coord_radius` | 1.2 | 金属が**水素結合の受容原子**（N/O）と対になるときの実効半径（Å）。**1.2 = AutoDock Vina。** 4 つの組（Zn-N, Zn-O, 他の金属-N, 他の金属-O）だけに効き、炭素や硫黄など受容原子でない相手は 1.2 のまま。 |
 | `[run.metal_radii]` | 全組 1.2 | 組ごとに実効半径を指定する表（`zn_n` / `zn_o` / `zn_ndon` / `zn_s` / `zn_f` / `zn_c` / `zn_p` / `other_n` / `other_o` / `other_ndon` / `other_s` / `other_f` / `other_c` / `other_p`）。省略した欄は `metal_coord_radius` の値。受容原子でない相手に届くのはこの表だけ。 |
@@ -399,24 +384,9 @@ Mode defaults applied          : n_runs = 1, n_pool_modes = 40
 | `n_runs` | **1** | **60** | **8** | （モード別のみ） |
 | `n_pool_modes` | **40** | 20 | 20 | 20 |
 
-**`n_pool_modes` の必要量は `n_runs` で決まる。** run 間マージへの供給は
-`n_runs × n_pool_modes` なので、`n_runs` が小さいモードほど大きなプールが要る。
-`tpe` が 40 なのは `n_runs`=1 で 1 本のプールしか供給源が無いため。
-
-HOLOGAP v0.1 tier F（3249 run）の実測: `tpe` は 20→40 で sampling が
-37.9% (1230/3249) → 39.6% (1285/3249)（+55 run, p<1e-4）、CPU +1.8%。40→60 は
-+9 run（p=0.064）で有意性を失うので 40 で止めた。`drift` は 20→5 で −33 run
-（p=0.00022）、`vina` は 20→5 で −177 run（p=1.7e-49）落ちるが CPU は変わらないため
-20 のままにした。**`n_pool_modes` は top-1 を動かさない**（3 モードすべてで有意差なし）。
-
-モード別既定を持たない保持関連の項目は全モード共通である:
+モード別既定を持たない保持関連の項目は全モード共通:
 `polish_modes` 20 / `n_output_modes` 9 / `cluster_rmsd` 2.0 Å / `min_rmsd` 1.0 Å /
-`rank_key` `inter` / `intra_14_scale` 0.0。`min_rmsd`・`n_output_modes`・
-`intra_14_scale` は AutoDock Vina と同じ値で、`n_pool_modes`・`polish_modes` は
-Vina（CLI 既定 9）より広い。`rank_key` は Vina（`inter + intra`）と意図的に違える。
-
-**新しいモード別既定を足すには `mode_defaults` にキー名と値を 1 行加えるだけでよい。**
-注入は TOML の生ドキュメント段で行うため、`[run]` の全パラメータに使える。
+`rank_key` `inter` / `intra_14_scale` 0.0。
 
 #### ポーズ保持の 3 段と、それぞれの上限
 
@@ -428,20 +398,6 @@ Vina（CLI 既定 9）より広い。`rank_key` は Vina（`inter + intra`）と
 | 1. run 内プール | 各 run が訪れた局所最小を受理/非受理を問わず保持（`cluster_insert`） | `n_pool_modes` | **20**（tpe は 40） | `min_rmsd` 1.0 | `num_saved_mins` = `n_poses` = **9** |
 | 2. run 間マージ | 全 run のプールを集約し大域ソート＋貪欲クラスタで代表を選び、**全件を厳密 f64 で精密化** | `polish_modes` | **20** | `cluster_rmsd` 2.0 | merge の `max_size` = **9**（閾値は 2 Å 固定） |
 | 3. 最終出力 | 精密化でポーズが寄るので再クラスタし、`rank_key` 昇順で出力 | `n_output_modes` | **9** | `cluster_rmsd` 2.0 | `--num_modes` = 9 |
-
-**既定は AutoDock Vina（9/9/9）より広い保持である**（2026-11-27 に 9/9/9 から変更。
-根拠は Vina への追従ではなく実測）。Vina が 9/9/9 であることは `main.cpp` の
-`v.global_search(exhaustiveness, num_modes, ...)`、`vina.cpp` の
-`parallelmc.mc.num_saved_mins = n_poses;`、`parallel_mc.cpp` の
-`merge_output_containers(..., mc.num_saved_mins);` から辿れる（`monte_carlo.cpp` の
-`// 20 - max size` は古いコメント、`monte_carlo.h` の `num_saved_mins(50)` も
-`vina.cpp` が上書きする）。
-
-探索の評価回数は上限に依らずほぼ不変で、増分は保持処理だけである（`n_pool_modes` を
-1000 まで上げても CPU 1.23 倍・`evals` 1.004 倍。HOLOGAP の 1 系で実測）。
-`polish_modes` はマージ段への供給（`n_runs` × `n_pool_modes`）が足りてはじめて効く。
-9→20 で `n_runs`=60 の drift は sampling +24 run（p=0.0027、出力枠 9 を埋める run が
-61% (1985/3249) → 98% (3184/3249)）、`n_runs`=1 の tpe は +2 run（p=0.79）。
 
 警告は 2 種類ある。
 
@@ -459,33 +415,8 @@ polish（厳密 f64・cap 無しの精密化）は座標を動かすので、**�
 | **`polish`（既定）** | 畳み込み → 生き残りを polish | polish 後の厳密値（`rank_key` に従う） | `polish_modes` 件 |
 | `vina` | **全候補を polish → 畳み込み** | polish 後の厳密 `inter + intra`（`rank_key` は見ない） | `n_runs × n_pool_modes` 件 |
 
-`vina` は **AutoDock Vina の規約**である。Vina は MC で受理したポーズを保持する直前に
-`authentic_v`（cap 無し）で最適化し、**その座標に対して**重複排除（`min_rmsd`）と
-`poses.sort()`（`e = all_grids + inter_pairs + intra_pairs + lig_intra`）を行う。つまり
-畳み込みと順位がどちらも cap 無し最適化後の座標で決まる。順位キーだけを合わせても
-再現できないのはこのためである。
-
-**実測**（tpe、対称性考慮 RMSD、top-1、McNemar 両側）:
-
-| セット | `polish` | `vina` | 差 | p |
-|---|---|---|---|---|
-| Astex 85 標的 × 3 seed（255 run） | 74.9% (191/255) | 72.5% (185/255) | −6 | 0.180 |
-| HOLOGAP tier F（3,249 run） | 22.3% (724/3249) | 21.7% (706/3249) | −18 | 0.151 |
-
-**どちらも `polish` が上だが有意ではない。** 向きが 2 セットで一致しているので既定に
-据えているだけで、決着には seed を増やす必要がある。
-
-一方で **`vina` は AutoDock Vina との一致を有意に改善する**。Astex・`--search vina`
-（255 run）で、AutoDock Vina と同じ 2 Å 判定になる run が 89.0% (227/255) → **96.9% (247/255)**
-（p=3.6e-05）。両方が外した run での 1 位ポーズの同一率（ist–ADV の RMSD < 1 Å）も
-52.1% (25/48) → **82.8% (48/58)** で、判定が揃っただけでなく**同じ誤極小を選ぶようになる**。
-Vina 互換性が要る場面では `vina` を選ぶ。
-
-**コスト**: `vina` は polish 回数が増える。tpe（1×40）は全体で +6.4%（HOLOGAP tier F で
-3.285 → 3.496 CPUh）。drift（60×20）は polish 回数が 60 倍になるため未測定。
-
-`polish` の設計意図は「intra 歪みの大きい near-native を低歪み decoy に負けて捨てない」
-ことで、`rank_key` が効くのもこちらだけ。
+`vina` は AutoDock Vina の規約で、畳み込みと順位がどちらも cap 無し最適化後の座標で決まる。
+`polish_modes` 件ではなく `n_runs × n_pool_modes` 件を polish するので、`n_runs` が大きいモードでは重くなる。
 
 **指定方法**: config の `[run] ranking`、または CLI `--ranking <polish|vina>`（config より優先）。
 `dock` と `screen` の両方にある。`--search vina`（探索アルゴリズム）とは無関係。実効値は
@@ -499,47 +430,6 @@ Pose ranking (seed)            : polish (cluster first, polish survivors, re-ran
 `screen` では **seed のポーズ選択にだけ効く**。子分子は seed のコアを剛体で重ね合わせ
 （Phase 2）、R 基の torsion だけ局所最適化する（Phase 3）経路で、run 間マージ・polish・
 最終クラスタを通らないため、最終候補の選択そのものが発生しない。
-
-#### 局所最適化の初期ステップの上限（v1.0.3）
-
-局所最適化は **BFGS ＋ バックトラッキング直線探索（Armijo）**で、全探索モード・全呼び出しが
-同じ実装を通る。直線探索の初期ステップは**生の勾配単位**なので、初回の方向
-（最急降下 p = −grad）では試行変位が `step · ‖grad‖` になる。激突配置（勾配ノルム 100 超）
-では一歩が数十 Å・数十 rad になり、**摂動の大きさが移動の大きさを決めていない制御外の
-大域拡散**になっていた（降下法としては正しい）。激突回避が初期歩幅の単位の副作用として
-働いていた形である。
-
-v1.0.3 で、**各反復の直線探索の初期ステップを自由度のブロックごとに切る**:
-
-```
-step ← min( step_init, 2.0 / ‖並進‖, 0.6 / ‖回転‖, 0.6 / ‖ねじれ‖ )   ※ノルム 0 の項は飛ばす
-```
-
-並進は Å、回転（scaled-axis）とねじれは rad。Armijo 判定（c1=1e-4）、後退（×0.5 最大 40 回）、
-ウォームスタート（前回採択 ×2、上限 1.0）は従来どおりで、**上限より小さい歩幅には触らない**。
-設定では変更できない固定値である（`crates/ist-dock/src/optimizer.rs`）。
-
-**実測（Astex 85 標的 × 独立な 2 つの seed 集合 × 10 seed = 1,700 対、`tpe`、対称性考慮 RMSD、
-top-1、McNemar 両側）**: 期待標的数 62.95 → 63.80 の **+0.85 標的**（74.1% (1259/1700) →
-75.1% (1276/1700)、38 対 55、**95% 信頼区間 −0.169〜+2.104 ポイント、p=0.0966**）。
-**差は検出できていない**（1,700 対で検出できるのはこの区間の範囲まで）。向きは 2 つの
-seed 集合で一致した（+0.40 と +1.30 標的）。
-
-**コストは実質無料**: 1 プロセス 1 スレッドの逐次 170 run で **CPU −0.92% / 実時間 −0.93% /
-エネルギー評価回数 −1.17%**。標的ごとには散る（CPU 比の中央 0.961、最小 0.799、最大 1.445、
-速くなったのは 61/85 標的）。低自由度で評価回数が減り（torsion 0〜2 で −12.5%）、
-高自由度で増える（torsion 9 以上で +19.8%）。
-
-**併せて観測された変化**: 保持ポーズ数が 7.439 → 6.985（**−6.1%**）に減り、
-候補全体での成功も両 seed 集合で減る側に揃った（合計 −13 件、区間 −1.712〜+0.250 ポイント、
-p=0.148）。探索対象 torsion 9 以上の帯では top-1 が −0.45 標的と逆転するが、6 標的 120 run で
-1ygc 単独（torsion 11、30.0% (6/20) → 0.0% (0/20)）が支配しており、この帯では判定できない。
-差が出たのは 14/85 標的で、残り 71 標的は同数である。
-
-**既定の出力は変わる**: 同一 seed でも出力ポーズは 100.0% (85/85) の標的・
-100.0% (1700/1700) の run で変化する。v1.0.2 以前の結果と直接は比較できない。
-上限を無限大にしたビルドが v1.0.2 と出力までバイト一致することは
-14 標的 × 3 seed × 4 モード = 168 組すべてで確認済み。
 
 #### 出力ポーズのスコア（REMARK）
 
@@ -563,78 +453,45 @@ REMARK IST RANKING: polish
 `SEARCH_KEY` は探索時の順位キー（run 内プールの保持キー。`polish` の同点時の副キー）。
 `RANKING` はそのポーズを選んだ手法。`--native` 指定時は `REMARK IST RMSD_TO_NATIVE` も付く。
 
-#### `tpe` モード（TPE=Tree-structured Parzen Estimator）
-`--search tpe` / `search = "tpe"` で選択。TPEvina-2.0（PSOVina 派生）の TPE を移植したもの。各次元を
-独立 Gaussian Parzen 混合でモデル化し、良観測（lower）近傍から候補をサンプル→ BFGS 局所最適化→観測更新を
-繰り返す（前半はウォームアップの一様ランダム）。局所最適化・スコア・grid は他モードと共通機構を再利用。
-- **決定論**: seeded `ChaCha8Rng` で駆動し**同一 seed でビット一致**。
-- **既定＝共有観測モード（`tpe_shared=true`）**: 総予算 `n_runs×auto_n_steps` を **1 本の共有観測プール・単一
-  モデルで逐次探索**（warmup 1 回のみ・前回結果を再利用）。独立多始点（各 run が別 warmup/観測/モデル）は初期
-  依存性の小さい TPE では冗長なため、これを排して効率化する。Astex 実測（`docs/results.202607111622`）:
-  - **同予算(n_runs=8)で旧・独立モードを上回る**（探索62 成功率 94.6→95.2%・meanScore −9.5703→−9.5790, 時間同等）。
-  - **同精度なら ~1.3–1.5× 高速**（`n_runs=5–6` で独立 n_runs=8 の成功率に到達, 時間 −20〜30%）。
-  - 利得源は**観測共有**そのもの。任意ノブ `tpe_reanchor_period`（0=単一アンカー[既定] / >0 で N 提案ごと探索的
-    restart）・`tpe_coverage_weight`（0=無効[既定] / >0 で未踏域重点。Astex では利得なし）は既定 off。
-  - meanRMSD は微増するが成功率は非退行〜改善（score-RMSD 乖離）。
-- **ステップ予算**: `n_steps=0`（自動）で `auto_n_steps_tpe`（vina より多め＝モデル用ウォームアップ確保）。
-- **ハイパーパラメータは config `[run]` で可変**（未指定なら TPEvina 準拠の既定）:
-  `tpe_ei_candidates`(25, EI 候補数) / `tpe_startup_ratio`(0.05, warmup 比) / `tpe_step_ratio`(0.10, auto n_steps 係数・大=深) /
-  `tpe_lower_cap`(10) / `tpe_greater_cap`(10, Parzen カーネル上限) / `tpe_density_reuse`(6, モデル再構築回数)。
-  加えて `chain_iters`(35, 1 提案あたり BFGS 反復) / `n_runs`（tpe 既定 1。局所チェーンで restart を代替）。
-- **局所チェーン（`tpe_local_chain` K）＝CLI 既定 ON**: 共有モードで各提案の初期 BFGS 後、competitive な basin
-  （初期 energy が `best_so_far + tpe_local_chain_margin` 以下）に対し Drift 流の短い MC チェーン（mutate+BFGS+
-  Metropolis を K 歩）を回して精密化＝MC の持続滞在(dwelling)を移植。**explore 律速で native が最深な標的の dwelling
-  失敗を救済**（例 1lpz 8.15→1.8Å, aff −10.58/inter −14.60）。低 n_runs で独立 restart を代替し**省コスト化**する
-  （`docs/results.202607121032`,`.121135`）。**CLI 既定プリセット（`tpe`）＝dock/screen 共通の単一プリセット**（旧
-  dock tpe(n_runs=3) と旧 screen tpe_fast(n_runs=1) を 2026-07-15 に一本化。config の各 `tpe_*` / `n_runs` で上書き可）。
-  既定値（10seed 全85 で **68.8%/−9.0757/284k ev/3.04s wall**＝Vina exh=8(70.8%) に肉薄・eval 20×/wall ~9× 軽量,
-  `docs/results.202607151422`）:
-  - **`n_runs=1` + `tpe_local_chain=15` + `tpe_local_chain_scale=0.75`**（<1.0 で変異幅縮小＝walk-off 抑制）。
-  - **局所探索スキップ `tpe_skip_local=true`**（QuickVina2 相当）で冗長 basin への初期 BFGS を省く。skip はモデルを
-    良 basin へ集中させるため margin を skip 対象別に分離する（下記）。`tpe_skip_cos=0.90`（勾配方向一致閾値・高いほど
-    保守的＝スキップ少）。
-  - **margin 分割**: `tpe_local_chain_margin=2.0`（skip 有効＝剛直側の狭ゲートで連鎖の過剰発火を抑制）／
-    **`tpe_nonskip_local_chain_margin=4.0`**（skip 無効＝柔軟側の広ゲートで精度回収）。旧「skip 時は一律 margin=2.0 で
-    精度非退行」は Astex24 小標本の誤りで全85では柔軟を巻き添えに −3.5pt 退行、剛直 2.0・柔軟 4.0 の分割が正解
-    （`docs/results.202607141930`）。攻めるなら margin=1.0 や `tpe_local_chain=0`（連鎖無効）。
-  - **skip の TORSDOF ゲート `tpe_skip_torsdof=7`**: `free_torsions.len() < 7` の剛直のみスキップし、中〜高自由度
-    (T≥7)では無効化＝BFGS 温存。スキップの精度コストは高DOF に集中する（native 盆地が難で BFGS 省略が native 消失に
-    直結, `docs/results.202607141810*`）。`0`=全リガンドに適用で旧挙動とビット一致。
-  - **剛直の TORSDOF 条件付き軽量化**（`free_torsions.len() < tpe_rigid_torsdof=6` の剛直に適用）:
-    (a) 局所チェーンを **`tpe_rigid_local_chain=8`** へ切替（剛直・低自由度デコイが Vina 関数の偽陽性深極小を掘り
-    early 濃縮 EF1% を下げる問題への対策, `HANDOFF.ef1_diagnosis.md`）、(b) n_steps を **`scale(T)=min(1, tpe_rigid_step_scale
-    + tpe_rigid_step_per_tors·T)`**（既定 `0.7 + 0.05·T`＝T=6 で満額 1.0）へ多段階縮小（`tpe_rigid_step_floor=200` が下限）。
-    **当初 K=0/BASE=0.5 は剛直 native(1u4d/1ke5/1tow,T2-4)の pose を −1.6/−2.4pt 退行させたため K=8/BASE=0.7 を採用**
-    （affinity＝スコアは中立でも RMSD は退行＝スコアのみの小標本評価は不可。剛直チェーンの wall コストはほぼ無い,
-    `docs/results.202607141930`）。EF1%/throughput 最優先なら config で `tpe_rigid_local_chain=0` へ。
-  - **ライブラリ既定（`TpeParams::default`）は全機構 OFF**（`tpe_local_chain=0` かつ `tpe_skip_local=false`, 剛直軽量化も
-    OFF）＝素の共有 TPE とビット一致（再現性契約）。上記プリセットは **CLI 層でのみ** 適用し、config で `tpe_*` を明示
-    すると上書きする。
-- 品質は標的依存（深い漏斗の標的で良好、探索性の要る標的では drift に劣ることがある）。
+#### `tpe` モードの設定キー
 
-**既定 `tpe` が既に低予算プリセット（`n_runs=1`＋局所チェーン＋スキップ＋剛直軽量化）＝スクリーニング推奨設定**。
-精度を上げたい場合のみ config で `n_runs` を増やす（局所チェーンが restart を代替するため通常は 1 で十分）:
-  ```toml
-  [run]
-  search  = "tpe"
-  scoring = "grid"
-  # n_runs = 1        # 既定（低予算）。精度最優先なら 2–3 に増やす（wall はほぼ線形に増加）
-  ```
+`--search tpe` / `search = "tpe"` で選択（既定）。**同一 seed でビット一致**する。
+以下は `[run]` に書いて上書きできる。括弧内が既定値。
 
-**旧・独立モード（`tpe_shared=false`）**: 従来の独立 n_runs 探索へ戻す（`docs/results.202607100834` とビット一致）。
-この独立モードでの補足知見:
-- **既定パラメータは精度パレート最適**（Astex OFAT, `docs/results.202607111515`）: ei/step/chain/n_runs を振っても
-  既定の meanScore を上回れない（`chain_iters↑`/`step_ratio↑`/`n_runs↑` は逆効果か ROI 極小）。
-- **速度プリセット「tpe-fast」**（独立モードで ~10% 高速・成功率非退行・meanScore ほぼ不変。共有既定では基本不要）:
-  ```toml
-  [run]
-  search            = "tpe"
-  scoring           = "grid"
-  n_runs            = 8
-  tpe_shared        = false
-  tpe_ei_candidates = 8    # 既定 25 → 提案あたり密度評価を削減（速度の主レバー）
-  tpe_density_reuse = 15   # 既定 6 → モデル再構築を増やし ei 削減の精度劣化を無コスト補償
-  ```
+| キー | 既定 | 説明 |
+|---|---|---|
+| `tpe_shared` | `true` | 総予算を 1 本の共有観測プールで逐次探索。`false` で run ごとに独立。 |
+| `tpe_ei_candidates` | 25 | 1 提案あたりの候補数。小さくすると速い。 |
+| `tpe_startup_ratio` | 0.05 | ウォームアップ（一様ランダム）の比率。 |
+| `tpe_step_ratio` | 0.10 | `n_steps=0`（自動）のときの係数。大きいほど深く探索。 |
+| `tpe_lower_cap` / `tpe_greater_cap` | 10 / 10 | Parzen カーネル数の上限。 |
+| `tpe_density_reuse` | 6 | モデルを再構築する回数。 |
+| `tpe_local_chain` | 15 | 提案ごとの追加探索の歩数。`0` で無効。 |
+| `tpe_local_chain_scale` | 0.75 | 追加探索 1 歩の変異幅（<1.0 で縮小）。 |
+| `tpe_local_chain_margin` | 2.0 | 追加探索に入るエネルギー幅（kcal/mol）。スキップ有効なリガンドに適用。 |
+| `tpe_nonskip_local_chain_margin` | 4.0 | 同、スキップ無効なリガンドに適用。 |
+| `tpe_skip_local` | `true` | 開始点の勾配が近傍の過去提案と同じ向き（余弦 > `tpe_skip_cos`）なら、その提案の局所最適化・追加探索・ポーズ保持・観測記録を省く。 |
+| `tpe_skip_cos` | 0.90 | 上の判定閾値。高いほどスキップが少ない。 |
+| `tpe_skip_torsdof` | 7 | スキップを `free_torsions.len() <` この値のリガンドに限定。`0` で全リガンド。 |
+| `tpe_rigid_torsdof` | 6 | この値未満の自由度を「剛直」とみなす（下 3 項の適用対象）。 |
+| `tpe_rigid_local_chain` | 8 | 剛直リガンドの追加探索の歩数。 |
+| `tpe_rigid_step_scale` / `tpe_rigid_step_per_tors` | 0.7 / 0.05 | 剛直リガンドの `n_steps` を `min(1, scale + per_tors·T)` 倍に縮小（T = 自由 torsion 数）。 |
+| `tpe_rigid_step_floor` | 200 | 上の縮小の下限。 |
+| `tpe_reanchor_period` | 0 | `>0` で N 提案ごとに探索的 restart。 |
+| `tpe_coverage_weight` | 0.0 | `>0` で未踏域を重視。 |
+| `chain_iters` | 35 | 1 提案あたりの局所最適化反復。 |
+
+上の既定値は CLI 層のプリセットである。ライブラリ既定（`TpeParams::default`）は
+`tpe_local_chain=0` かつ `tpe_skip_local=false` で、剛直向けの縮小も無効。
+
+より網羅的に探索したいときは `n_runs` を増やす（増やすと実行時間はほぼ線形に増える）:
+
+```toml
+[run]
+search  = "tpe"
+scoring = "grid"
+n_runs  = 1        # 既定
+```
 
 ### `[screen]` パラメータ（`screen` のみ）
 
@@ -738,22 +595,4 @@ python3 tools/preprocess/cluster_library.py <target> [--tanimoto 0.6] [--max N]
 ```
 
 Morgan フィンガープリント（r=2, 2048bit）の Tanimoto 類似度で前ふるいし、連結成分をクラスタ候補とする。
-CLI 単体ではクラスタサイズ分布の統計を出力する診断用途。`read_ism` / `morgan_fps` / `cluster_by_tanimoto` /
-`mcs_of` は `build_library.py` からモジュールとして import されるコア関数。
-
----
-
-## 6. リポジトリ構成
-
-```
-crates/ist-core   原子型・Vina スコア・幾何・grid・SIMD カーネル … 純計算
-crates/ist-io     PDBQT パーサ・TOML config・クラスタライブラリ I/O
-crates/ist-dock   ligand(torsion木)・optimizer(BFGS)・search(MC)・energy・screen・phases
-crates/ist-cli    バイナリ `ist-dock`（score / dock / screen / pack）
-tools/             ist_screening.py（平坦/singleton スクリーニング実行, §2.3.2）
-tools/preprocess/  クラスタライブラリ前処理スクリプト（build_library.py 等, §5）
-configs/           注釈付きサンプル設定（dock.example.toml / screen.example.toml）
-```
-
-主要アルゴリズム: Iterated Local Search（MC＋BFGS, 解析的勾配）/ Vina 互換スコア（grid 補間 or 直接 SIMD）/
-RMSD ポーズクラスタリング / scaffold 固定ドッキング（Kabsch 重ね合わせ）。
+CLI 単体で実行するとクラスタサイズ分布の統計を出力する。
