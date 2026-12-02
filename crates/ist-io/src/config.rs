@@ -421,7 +421,13 @@ pub struct RunOpts {
     /// 焼きなまし温度の終値（低温で収束）。
     #[serde(default = "default_temp_final")]
     pub temp_final: f64,
-    /// ILS 鎖の各ステップ局所最適化反復（浅く保ち、鎖を基底間でドリフトさせ広く探索）。
+    /// **1 回の局所最適化（BFGS）の反復上限。`tpe` と `drift` の両方で効く**。
+    /// `tpe`: 提案ごとの初期局所最適化と周辺探索の各歩、つまり tpe の全局所最適化が
+    /// これを使う（`TpeParams::local_iters` は 0 のままなので常にこの値に落ちる）。
+    /// `drift`: ILS 鎖の各ステップ（浅く保ち、鎖を基底間でドリフトさせ広く探索）。
+    /// `vina`: **使わない**（AutoDock Vina 忠実の per-step 上限 `(25 + 可動原子数)/3`）。
+    /// tpe では計算量をもっとも大きく動かす設定である（1g9v・seed 42 の実測で
+    /// 35 → 20 にすると評価回数が 250,981 → 115,890 回＝ −53.8%）。
     #[serde(default = "default_chain_iters")]
     pub chain_iters: usize,
     /// 代表ポーズの最終精密化反復（厳密 f64 で厚く）。

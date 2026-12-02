@@ -357,7 +357,7 @@ scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32
 | `skip_local` | モード別 | **局所探索スキップの方式。探索モードとは独立**。`false`=しない / `"qvina2"`=QuickVina2 由来のスキップを**全リガンド**に適用 / `"tpe_rigid"`=それを**剛直なリガンドに限って**適用（自由 torsion 数 < `tpe_skip_torsdof`）＝**`tpe` 専用**。未指定の既定は `tpe`=`"tpe_rigid"`、`drift`/`vina`=`false`。`--skip-local` で上書き可。`true` はどちらを指すか決まらないのでエラーにする。 |
 | `skip_cos` | 0.90 | **局所探索スキップの勾配方向一致閾値（cos）。全探索モード共通**。候補点の勾配が近傍の既知斜面と同じ向き（cos > この値）なら同一 basin と判断して局所最適化を省く。低いほどスキップが多い。`--skip-cos` で上書き可。 |
 | `hunt_cap` | 10.0 | 探索中の正エネルギー上限（Vina curl）。激突ポーズの暴走を抑え深い極小へ抜けやすくする。`1e9` で無効化。polish は常に無効（authentic）。 |
-| `chain_iters` | **35** | ILS 各ステップの局所最適化反復。 |
+| `chain_iters` | **35** | **1 回の局所最適化の反復上限。`tpe` と `drift` の両方で効く**。`tpe` では提案ごとの局所最適化と周辺探索の各歩すべてがこれを使うため、**計算量をもっとも大きく動かす設定**（1 標的・1 seed の実測で 35 → 20 にすると評価回数が約半分）。`drift` では ILS 鎖の各ステップ。`vina` は使わない（AutoDock Vina 忠実の per-step 上限を使う）。 |
 | `polish_iters` | 20 | 代表ポーズの最終厳密 f64 精密化反復。 |
 | `n_pool_modes` | **モード別**: `tpe`=**40** / 他=**20** | **run 内のプール**に保持する最大ポーズ数（`cluster_insert` の上限）。AutoDock Vina の `num_saved_mins`（= `n_poses`）に対応する枠。**Vina の CLI 既定は 9** なので Vina より広い。`tpe` は `n_runs`=1 でマージ段への供給が 1 プール分しかないため広く取る（根拠は下記「モード別の既定値」）。 |
 | `polish_modes` | **20** | **run 間のマージ**で残す代表モード数（= 厳密 f64 で精密化する件数）。AutoDock Vina の run 間マージ上限（`merge_output_containers` の `max_size = mc.num_saved_mins`）に対応。**Vina の CLI 既定も 9**。 |
@@ -490,7 +490,7 @@ REMARK IST RANKING: polish
 | `tpe_rigid_step_floor` | 200 | 上の縮小の下限。 |
 | `tpe_reanchor_period` | 0 | `>0` で N 提案ごとに探索的 restart。 |
 | `tpe_coverage_weight` | 0.0 | `>0` で未踏域を重視。 |
-| `chain_iters` | 35 | 1 提案あたりの局所最適化反復。 |
+| `chain_iters` | 35 | 1 回の局所最適化の反復上限。tpe 専用のキーではなく `[run]` の共通キー（上の `[run]` 表を参照）。提案ごとの局所最適化と周辺探索の各歩すべてに効く。 |
 
 上の既定値は CLI 層のプリセットである。ライブラリ既定（`TpeParams::default`）は
 `tpe_local_chain=0` で追加探索を行わず、剛直向けの縮小も無効。
