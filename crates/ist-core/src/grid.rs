@@ -15,7 +15,7 @@ use wide::f64x4;
 use crate::atom_types::XsType;
 use crate::geometry::Vec3;
 use crate::scoring::{pair_factors, pair_sum_radii, ScoredAtom, CUTOFF};
-use crate::scoring_simd::probe_energies_f64x4;
+use crate::scoring_simd::ProbeDistances;
 
 /// 1 つのリガンド XS 型に対する 3D エネルギーマップ（f32、行優先 [ix + nx*(iy + ny*iz)]）。
 #[derive(Debug, Clone)]
@@ -138,6 +138,32 @@ pub struct VinaGrid {
     maps: Vec<Option<GridMap>>,
 }
 
+/// 受容体の型とプローブの半径グループごとに必要な係数。
+struct ProbeGroup {
+    sum_radii: f64,
+    factors: Vec<(f64, f64)>,
+}
+
+/// 1 行の距離を使って同じ半径和の型に一括加算する。
+#[inline]
+fn accumulate_row<const N: usize>(
+    distances: &[ProbeDistances],
+    start: usize,
+    acc: &mut [Vec<f64>],
+    radii: f64,
+    factors: [(f64, f64); N],
+) {
+    let planes: &mut [Vec<f64>; N] = acc.try_into().unwrap();
+    let mut rows = planes.each_mut().map(|a| a[start..].as_chunks_mut::<4>().0.iter_mut());
+    for &d in distances {
+        let values = d.energies(radii, factors);
+        for (row, v) in rows.iter_mut().zip(values) {
+            let dst = row.next().unwrap();
+            *dst = (f64x4::new(*dst) + v).to_array();
+        }
+    }
+}
+
 impl VinaGrid {
     /// 探索ボックス（中心・サイズ）に余白 `margin` を足した格子を用意する（マップは未生成）。
     pub fn new(receptor: &[ScoredAtom], center: Vec3, size: Vec3, spacing: f64, margin: f64) -> Self {
@@ -176,7 +202,7 @@ impl VinaGrid {
                 continue;
             }
             seen[t.index()] = true;
-            // 同時に持つ f64 の作業面を 4 枚までに制限する。
+            // 同じ半径和の型を 4 型まで同時に評価する。
             let group = groups.iter_mut().find(|g| {
                 g.len() < 4 && XsType::ALL.iter().all(|&r| {
                     !present[r.index()] || pair_sum_radii(g[0], r) == pair_sum_radii(t, r)
@@ -188,42 +214,43 @@ impl VinaGrid {
                 groups.push(vec![t]);
             }
         }
-        for group in groups {
-            match group.as_slice() {
-                &[a] => self.install([a]),
-                &[a, b] => self.install([a, b]),
-                &[a, b, c] => self.install([a, b, c]),
-                &[a, b, c, d] => self.install([a, b, c, d]),
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    fn install<const N: usize>(&mut self, types: [XsType; N]) {
-        for (t, map) in types.into_iter().zip(self.build_maps(types)) {
+        let types: Vec<_> = groups.iter().flatten().copied().collect();
+        let maps = self.build_maps(&groups, types.len());
+        for (t, map) in types.into_iter().zip(maps) {
             self.maps[t.index()] = Some(map);
         }
     }
 
-    /// 半径和の等しい型をまとめて構築する。受容体原子ごとにカットオフ球内の格子点へ
-    /// x 方向 4 点ずつ寄与を加算し、同じ z 面の全型を 1 タスクで処理する。
-    /// 型ごとに受容体原子の加算順を保ち、f64 で合算した後に f32 へ変換する。
-    fn build_maps<const N: usize>(&self, types: [XsType; N]) -> [GridMap; N] {
+    /// z 面を並列処理し、各受容体原子のカットオフ球と格子の交差範囲を全型で共有。
+    /// x の 1 行ごとに距離を 4 点ずつ計算し、全半径グループで使い回す。
+    fn build_maps(&self, groups: &[Vec<XsType>], n: usize) -> Vec<GridMap> {
+        let params = XsType::ALL.map(|r| {
+            groups
+                .iter()
+                .map(|g| ProbeGroup {
+                    sum_radii: pair_sum_radii(g[0], r),
+                    factors: g.iter().map(|&t| pair_factors(t, r)).collect(),
+                })
+                .collect::<Vec<_>>()
+        });
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         let (ox, oy, oz) = (self.origin.x, self.origin.y, self.origin.z);
         let sp = self.spacing;
         let cutoff2 = CUTOFF * CUTOFF;
         let receptor = &self.receptor;
-        let mut data: [Vec<f32>; N] = std::array::from_fn(|_| vec![0.0; nx * ny * nz]);
-        // 出力は型別に連続のまま、同じ z のスライスを 1 つのタスクに渡す。
-        let mut chunks = data.each_mut().map(|v| v.chunks_exact_mut(nx * ny));
-        let planes: Vec<[_; N]> = (0..nz)
-            .map(|_| std::array::from_fn(|i| chunks[i].next().unwrap()))
-            .collect();
+        let mut data = vec![vec![0.0f32; nx * ny * nz]; n];
+        let mut planes: Vec<Vec<&mut [f32]>> = (0..nz).map(|_| Vec::with_capacity(n)).collect();
+        for map in &mut data {
+            for (plane, slice) in planes.iter_mut().zip(map.chunks_exact_mut(nx * ny)) {
+                plane.push(slice);
+            }
+        }
         planes.into_par_iter().enumerate().for_each(|(iz, slices)| {
             let pz = oz + iz as f64 * sp;
-            // このスライス専用の f64 アキュムレータ（現行の点ごと f64 和と同じ精度）。
-            let mut acc: [Vec<f64>; N] = std::array::from_fn(|_| vec![0.0; nx * ny]);
+            // x 方向の末尾の余分な SIMD レーンは 3 要素分の余白に書き、出力時に捨てる。
+            let stride = nx + 3;
+            let mut acc = vec![vec![0.0f64; stride * ny]; n];
+            let mut distances = Vec::with_capacity(nx.div_ceil(4));
             for a in receptor.iter() {
                 let (ax, ay, az) = (a.pos.x, a.pos.y, a.pos.z);
                 let dz = pz - az;
@@ -231,10 +258,7 @@ impl VinaGrid {
                 if rxy2 <= 0.0 {
                     continue; // この z はこの原子のカットオフ球外
                 }
-                // 半径の和はここで決める（金属が受容原子と対になるときの差し替えを含む。段 110）。
-                let sum_radii = pair_sum_radii(types[0], a.xs);
-                // 疎水・水素結合のペア係数も scoring 側で決める（金属の対照切り替えを含む）。
-                let factors = types.map(|t| pair_factors(t, a.xs));
+                let params = &params[a.xs.index()];
                 let rxy = rxy2.sqrt();
                 let iy_lo = (((ay - rxy - oy) / sp).floor() as isize).max(0);
                 let iy_hi = (((ay + rxy - oy) / sp).ceil() as isize).min(ny as isize - 1);
@@ -251,39 +275,49 @@ impl VinaGrid {
                     if ix_hi < ix_lo {
                         continue;
                     }
-                    let row = nx * iy as usize;
+                    distances.clear();
                     let mut ix = ix_lo;
                     while ix <= ix_hi {
                         let x0 = ox + ix as f64 * sp;
                         let pxv = f64x4::new([x0, x0 + sp, x0 + 2.0 * sp, x0 + 3.0 * sp]);
                         let dx = pxv - f64x4::splat(ax);
-                        let vals = probe_energies_f64x4(dx, dy, dz, sum_radii, factors);
-                        for k in 0..N {
-                            let lanes = vals[k].to_array();
-                            let mut lane = 0usize;
-                            while lane < 4 && ix + lane as isize <= ix_hi {
-                                acc[k][row + ix as usize + lane] += lanes[lane];
-                                lane += 1;
-                            }
-                        }
+                        distances.push(ProbeDistances::new(dx, dy, dz));
                         ix += 4;
+                    }
+                    let start = stride * iy as usize + ix_lo as usize;
+                    let mut rest = acc.as_mut_slice();
+                    for g in params {
+                        let (out, tail) = rest.split_at_mut(g.factors.len());
+                        rest = tail;
+                        let r = g.sum_radii;
+                        match *g.factors.as_slice() {
+                            [a] => accumulate_row(&distances, start, out, r, [a]),
+                            [a, b] => accumulate_row(&distances, start, out, r, [a, b]),
+                            [a, b, c] => accumulate_row(&distances, start, out, r, [a, b, c]),
+                            [a, b, c, d] => accumulate_row(&distances, start, out, r, [a, b, c, d]),
+                            _ => unreachable!(),
+                        }
                     }
                 }
             }
             for (slice, values) in slices.into_iter().zip(acc) {
-                for (dst, v) in slice.iter_mut().zip(values) {
-                    *dst = v as f32;
+                for (out, row) in slice.chunks_exact_mut(nx).zip(values.chunks_exact(stride)) {
+                    for (dst, &v) in out.iter_mut().zip(row) {
+                        *dst = v as f32;
+                    }
                 }
             }
         });
-        data.map(|data| GridMap {
-            origin: self.origin,
-            spacing: self.spacing,
-            nx,
-            ny,
-            nz,
-            data,
-        })
+        data.into_iter()
+            .map(|data| GridMap {
+                origin: self.origin,
+                spacing: self.spacing,
+                nx,
+                ny,
+                nz,
+                data,
+            })
+            .collect()
     }
 
     /// 型 `t` のマップ（`ensure` 済み前提）。

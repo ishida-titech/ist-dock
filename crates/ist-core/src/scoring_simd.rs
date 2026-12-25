@@ -404,57 +404,64 @@ pub fn probe_energy_f64x4(
     az: f64,
 ) -> f64x4 {
     let dx = px - f64x4::splat(ax);
-    probe_energies_f64x4(dx, py - ay, pz - az, sum_radii, [(hyd_pair_s, hb_pair_s)])[0]
+    ProbeDistances::new(dx, py - ay, pz - az).energies(sum_radii, [(hyd_pair_s, hb_pair_s)])[0]
 }
 
-/// 半径和が共通の XS 型は距離・ガウス項・反発項を 1 回だけ計算する。
-#[inline]
-pub(crate) fn probe_energies_f64x4<const N: usize>(
-    dx: f64x4,
-    dy: f64,
-    dz: f64,
-    sum_radii: f64,
-    factors: [(f64, f64); N],
-) -> [f64x4; N] {
-    let zero = f64x4::ZERO;
-    let cutoff2 = f64x4::splat(CUTOFF * CUTOFF);
-    let two = f64x4::splat(2.0);
-    let three = f64x4::splat(3.0);
-    let half_lo = f64x4::splat(0.5);
-    let one_five = f64x4::splat(1.5);
-    let neg_07 = f64x4::splat(-0.7);
-    let neg_inv_07 = f64x4::splat(-1.0 / 0.7);
-    let w_g1 = f64x4::splat(W_GAUSS1);
-    let w_g2 = f64x4::splat(W_GAUSS2);
-    let w_rep = f64x4::splat(W_REPULSION);
-    let w_hyd = f64x4::splat(W_HYDROPHOBIC);
-    let w_hb = f64x4::splat(W_HBOND);
+/// 受容体原子と連続する 4 格子点との距離。全半径グループで共有する。
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeDistances {
+    r: f64x4,
+    mask: f64x4,
+}
 
-    let dy = f64x4::splat(dy);
-    let dz = f64x4::splat(dz);
-    let r2 = dx * dx + dy * dy + dz * dz;
-    let r = r2.sqrt();
-    let d = r - f64x4::splat(sum_radii);
+impl ProbeDistances {
+    #[inline]
+    pub(crate) fn new(dx: f64x4, dy: f64, dz: f64) -> Self {
+        let dy = f64x4::splat(dy);
+        let dz = f64x4::splat(dz);
+        let r2 = dx * dx + dy * dy + dz * dz;
+        Self {
+            r: r2.sqrt(),
+            mask: r2.cmp_lt(f64x4::splat(CUTOFF * CUTOFF)),
+        }
+    }
 
-    let z1 = d * two;
-    let g1 = (zero - z1 * z1).exp();
-    let z2 = (d - three) * half_lo;
-    let g2 = (zero - z2 * z2).exp();
-    let rep = d.cmp_lt(zero).blend(d * d, zero);
-    // hydrophobic / hbond のペア係数は原子・型で決まるスカラ（全レーン共通）。
-    let hv = d
-        .cmp_le(half_lo)
-        .blend(f64x4::ONE, d.cmp_ge(one_five).blend(zero, one_five - d));
-    let hbv = d
-        .cmp_le(neg_07)
-        .blend(f64x4::ONE, d.cmp_ge(zero).blend(zero, d * neg_inv_07));
+    #[inline]
+    pub(crate) fn energies<const N: usize>(self, sum_radii: f64, factors: [(f64, f64); N]) -> [f64x4; N] {
+        let zero = f64x4::ZERO;
+        let two = f64x4::splat(2.0);
+        let three = f64x4::splat(3.0);
+        let half_lo = f64x4::splat(0.5);
+        let one_five = f64x4::splat(1.5);
+        let neg_07 = f64x4::splat(-0.7);
+        let neg_inv_07 = f64x4::splat(-1.0 / 0.7);
+        let w_g1 = f64x4::splat(W_GAUSS1);
+        let w_g2 = f64x4::splat(W_GAUSS2);
+        let w_rep = f64x4::splat(W_REPULSION);
+        let w_hyd = f64x4::splat(W_HYDROPHOBIC);
+        let w_hb = f64x4::splat(W_HBOND);
 
-    let shared = w_g1 * g1 + w_g2 * g2 + w_rep * rep;
-    let mask = r2.cmp_lt(cutoff2);
-    factors.map(|(hyd, hb)| {
-        let value = shared + w_hyd * hv * f64x4::splat(hyd) + w_hb * hbv * f64x4::splat(hb);
-        mask.blend(value, zero)
-    })
+        let d = self.r - f64x4::splat(sum_radii);
+
+        let z1 = d * two;
+        let g1 = (zero - z1 * z1).exp();
+        let z2 = (d - three) * half_lo;
+        let g2 = (zero - z2 * z2).exp();
+        let rep = d.cmp_lt(zero).blend(d * d, zero);
+        // hydrophobic / hbond のペア係数は原子・型で決まるスカラ（全レーン共通）。
+        let hv = d
+            .cmp_le(half_lo)
+            .blend(f64x4::ONE, d.cmp_ge(one_five).blend(zero, one_five - d));
+        let hbv = d
+            .cmp_le(neg_07)
+            .blend(f64x4::ONE, d.cmp_ge(zero).blend(zero, d * neg_inv_07));
+
+        let shared = w_g1 * g1 + w_g2 * g2 + w_rep * rep;
+        factors.map(|(hyd, hb)| {
+            let value = shared + w_hyd * hv * f64x4::splat(hyd) + w_hb * hbv * f64x4::splat(hb);
+            self.mask.blend(value, zero)
+        })
+    }
 }
 
 #[cfg(test)]
