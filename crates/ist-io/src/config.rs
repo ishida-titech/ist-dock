@@ -271,6 +271,9 @@ pub struct RunOpts {
     /// 退行しうる（実測: 0 で一部標的が退行、2 で全標的中立）。環境変数 `IST_GRID_MARGIN` で更に上書き可。
     #[serde(default = "default_grid_margin")]
     pub grid_margin: f64,
+    /// グリッド構築のガウス項に 64 KiB の近似表を使う。既定は直接計算。
+    #[serde(default)]
+    pub grid_lut: bool,
     /// 探索モード（**既定: tpe**）。`drift`=drift 鎖 ILS、`vina`=Vina 忠実 MC。
     /// 局所探索のスキップは探索モードから独立した `skip_local` で指定する。
     #[serde(default)]
@@ -538,6 +541,7 @@ impl Default for RunOpts {
             n_steps: default_n_steps(),
             scoring: Scoring::default(),
             grid_margin: default_grid_margin(),
+            grid_lut: false,
             search: SearchMode::default(),
             skip_cos: default_skip_cos(),
             skip_local: None,
@@ -831,6 +835,18 @@ mod tests {
         assert_eq!(cfg.run.seed, 42); // 既定値
         assert_eq!(cfg.run.grid_margin, 2.0); // 既定 margin
         assert!(cfg.receptor.is_none());
+    }
+
+    #[test]
+    fn grid_lut_is_opt_in() {
+        let input = "[box]\ncenter=[0,0,0]\nsize=[20,20,20]\n[run]\n";
+        assert!(!RunOpts::default().grid_lut);
+        assert!(!parse_with_mode(input, None).unwrap().run.grid_lut);
+        for enabled in [true, false] {
+            let cfg = parse_with_mode(&format!("{input}grid_lut = {enabled}"), None).unwrap();
+            assert_eq!(cfg.run.grid_lut, enabled);
+        }
+        assert!(parse_with_mode(&format!("{input}grid_lut = 123"), None).is_err());
     }
 
     #[test]

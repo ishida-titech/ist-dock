@@ -127,6 +127,8 @@ impl GridMap {
 /// 受容体ボックスに対する型→マップの集合（オンデマンド生成）。
 #[derive(Debug, Clone)]
 pub struct VinaGrid {
+    // 同じグリッドへの型の追加時にも、生成済みマップと同じ計算法を使う。
+    use_lut: bool,
     origin: Vec3,
     spacing: f64,
     nx: usize,
@@ -146,7 +148,7 @@ struct ProbeGroup {
 
 /// 1 行の距離を使って同じ半径和の型に一括加算する。
 #[inline]
-fn accumulate_row<const N: usize>(
+fn accumulate_row<const N: usize, const LUT: bool>(
     distances: &[ProbeDistances],
     start: usize,
     acc: &mut [Vec<f64>],
@@ -156,7 +158,7 @@ fn accumulate_row<const N: usize>(
     let planes: &mut [Vec<f64>; N] = acc.try_into().unwrap();
     let mut rows = planes.each_mut().map(|a| a[start..].as_chunks_mut::<4>().0.iter_mut());
     for &d in distances {
-        let values = d.energies(radii, factors);
+        let values = d.energies::<N, LUT>(radii, factors);
         for (row, v) in rows.iter_mut().zip(values) {
             let dst = row.next().unwrap();
             *dst = (f64x4::new(*dst) + v).to_array();
@@ -167,6 +169,18 @@ fn accumulate_row<const N: usize>(
 impl VinaGrid {
     /// 探索ボックス（中心・サイズ）に余白 `margin` を足した格子を用意する（マップは未生成）。
     pub fn new(receptor: &[ScoredAtom], center: Vec3, size: Vec3, spacing: f64, margin: f64) -> Self {
+        Self::new_with_lut(receptor, center, size, spacing, margin, false)
+    }
+
+    /// use_lut が真なら、グリッド構築時のガウス項に 64 KiB の近似表を使う。
+    pub fn new_with_lut(
+        receptor: &[ScoredAtom],
+        center: Vec3,
+        size: Vec3,
+        spacing: f64,
+        margin: f64,
+        use_lut: bool,
+    ) -> Self {
         let half = size * 0.5;
         let extent = Vec3::new(half.x + margin, half.y + margin, half.z + margin);
         let origin = center - extent;
@@ -174,6 +188,7 @@ impl VinaGrid {
         let n = |s: f64| ((s / spacing).ceil() as usize) + 1;
         let (nx, ny, nz) = (n(span.x), n(span.y), n(span.z));
         VinaGrid {
+            use_lut,
             origin,
             spacing,
             nx,
@@ -215,7 +230,12 @@ impl VinaGrid {
             }
         }
         let types: Vec<_> = groups.iter().flatten().copied().collect();
-        let maps = self.build_maps(&groups, types.len());
+        // 内側の格子点ループに実行時分岐を持ち込まない。
+        let maps = if self.use_lut {
+            self.build_maps::<true>(&groups, types.len())
+        } else {
+            self.build_maps::<false>(&groups, types.len())
+        };
         for (t, map) in types.into_iter().zip(maps) {
             self.maps[t.index()] = Some(map);
         }
@@ -223,7 +243,7 @@ impl VinaGrid {
 
     /// z 面を並列処理し、各受容体原子のカットオフ球と格子の交差範囲を全型で共有。
     /// x の 1 行ごとに距離を 4 点ずつ計算し、全半径グループで使い回す。
-    fn build_maps(&self, groups: &[Vec<XsType>], n: usize) -> Vec<GridMap> {
+    fn build_maps<const LUT: bool>(&self, groups: &[Vec<XsType>], n: usize) -> Vec<GridMap> {
         let params = XsType::ALL.map(|r| {
             groups
                 .iter()
@@ -291,10 +311,10 @@ impl VinaGrid {
                         rest = tail;
                         let r = g.sum_radii;
                         match *g.factors.as_slice() {
-                            [a] => accumulate_row(&distances, start, out, r, [a]),
-                            [a, b] => accumulate_row(&distances, start, out, r, [a, b]),
-                            [a, b, c] => accumulate_row(&distances, start, out, r, [a, b, c]),
-                            [a, b, c, d] => accumulate_row(&distances, start, out, r, [a, b, c, d]),
+                            [a] => accumulate_row::<_, LUT>(&distances, start, out, r, [a]),
+                            [a, b] => accumulate_row::<_, LUT>(&distances, start, out, r, [a, b]),
+                            [a, b, c] => accumulate_row::<_, LUT>(&distances, start, out, r, [a, b, c]),
+                            [a, b, c, d] => accumulate_row::<_, LUT>(&distances, start, out, r, [a, b, c, d]),
                             _ => unreachable!(),
                         }
                     }
@@ -388,6 +408,25 @@ mod tests {
             assert_eq!(actual.len(), expected.len());
             for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "{t:?} node {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn lut_matches_default_maps_for_all_types() {
+        let rec = receptor();
+        let size = Vec3::new(18.0, 5.0, 3.0);
+        let mut baseline = VinaGrid::new(&rec, Vec3::zeros(), size, 0.375, 0.0);
+        let mut fast = VinaGrid::new_with_lut(&rec, Vec3::zeros(), size, 0.375, 0.0, true);
+        baseline.ensure(&XsType::ALL);
+        fast.ensure(&XsType::ALL[..3]);
+        fast.ensure(&XsType::ALL);
+        for t in XsType::ALL {
+            let expected = &baseline.map(t).data;
+            let actual = &fast.map(t).data;
+            assert_eq!(actual.len(), expected.len());
+            for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "{t:?} node {i}");
             }
         }
     }

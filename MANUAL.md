@@ -1,6 +1,6 @@
 # MANUAL.md — IST-Dock 利用マニュアル
 
-**対象バージョン: v1.1.1**（`ist-dock --version` で確認できる）。本書は v1.1.1 の
+**対象バージョン: v1.1.2**（`ist-dock --version` で確認できる）。本書は v1.1.2 の
 コマンド引数と設定キーを記述する。**v1.0.x の設定ファイルはそのままでは読めない**
 （探索モード名と局所探索スキップの指定が変わり、`[run]` の未知キーがエラーになった）。
 v1.0.x からの移行は §3「`[run]` パラメータと既定値」の `search` / `skip_local` /
@@ -62,7 +62,7 @@ v3 非対応の旧 CPU では動かないため、既定ビルドは portable ba
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.1.1 (git <build hash>)
+# IST-Dock  v1.1.2 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -100,7 +100,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 ### 2.2 `dock` — 単一リガンドのドッキング
 
 ```sh
-./target/release/ist-dock dock <run.toml> <receptor.pdbqt> <ligand.pdbqt> [--native NATIVE.pdbqt] [--out OUT.pdbqt] [--local-only] [--search MODE] [--trace TRACE.tsv]
+./target/release/ist-dock dock <run.toml> <receptor.pdbqt> <ligand.pdbqt> [--native NATIVE.pdbqt] [--out OUT.pdbqt] [--local-only] [--search MODE] [--grid-lut on|off] [--trace TRACE.tsv]
 ```
 
 | 引数 | 説明 |
@@ -112,6 +112,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 | `-o, --out` | 出力ポーズ PDBQT（既定: `<ligand>_ist_out.pdbqt`）。 |
 | `--local-only` | 診断用。大域探索せず入力ポーズから局所最適化のみ。 |
 | `--search <tpe\|drift\|vina>` | 探索アルゴリズムを上書き（config `search` より優先）。**`tpe`=既定**（共有 TPE の低予算プリセット, n_runs=1。dock/screen 共通）/ `drift`=ドリフト鎖 ILS（旧称 `standard`, 後方互換で受理）/ `vina`=Vina 忠実 MC。 |
+| `--grid-lut <on\|off>` | グリッド構築でガウス項の近似表を使うかを指定する。`[run] grid_lut` より優先。既定は `off`。 |
 | `--skip-local <false\|qvina2\|tpe_rigid>` | 局所探索スキップの方式を上書き（config `skip_local` より優先）。`false`=しない / `qvina2`=全リガンド / `tpe_rigid`=剛直リガンドのみ（`tpe` 専用）。 |
 | `--trace <TSV>` | **診断用**: 探索の全ステップを TSV 出力（全モード対応, §2.2.1）。探索結果には無影響・決定論維持。`--local-only` では無効。 |
 | `--skip-cos <f64>` | 局所探索スキップの勾配方向一致閾値（cos）を上書き。**全探索モード共通**。高い=保守的（スキップ少）、低い=攻める（スキップ多）。省略時は config `skip_cos`（既定 0.90）。旧名 `--qvina-cos` も受理。**マイナーオプションのため `--help` には非表示**（機能は有効）。 |
@@ -121,13 +122,14 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.1.1 (git <build hash>)
+# IST-Dock  v1.1.2 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (1920 atoms scored)
 Ligand   : ligand.pdbqt  (18 atoms scored)
 
 Search mode                    : TPE
 Scoring backend                : Grid
+Grid LUT                       : off
 Search box center (x,y,z)      : 68.316, 35.111, 19.715
 Search box size (x,y,z)        : 16.500, 14.250, 12.750
 Receptor atoms in box          : 1047
@@ -230,10 +232,11 @@ Output poses                   : out.pdbqt
 
 ```sh
 ./target/release/ist-dock screen <run.toml> <receptor.pdbqt> <library.toml|library.bin> \
-    [--out ranking.tsv] [--poses-out poses.pdbqt --top N] [--pin-threads] [--search MODE]
+    [--out ranking.tsv] [--poses-out poses.pdbqt --top N] [--pin-threads] [--search MODE] [--grid-lut on|off]
 ```
 
-単一受容体に対しライブラリ全分子をドッキングする。**共有グリッドを 1 度だけ構築して全分子で再利用**する。
+単一受容体に対しライブラリ全分子をドッキングする。既定ボックスのグリッドは 1 度だけ構築して共有する。
+`--grid-lut on` / `--grid-lut off` は共有グリッドとクラスタごとの個別グリッドの両方に適用する。
 ライブラリは TOML マニフェスト（小規模・デバッグ）か `pack` 済みバイナリ（`.bin`、大規模・memmap streaming）。
 オプション:
 `--search`（dock と同じ。seed 探索に適用）・`--poses-out`（上位 `--top` をマルチモデル PDBQT 出力）・
@@ -337,6 +340,7 @@ size   = [20.0, 20.0, 20.0]      # ボックス寸法 [x,y,z] Å（必須）
 [run]
 seed     = 42
 n_runs   = 8                     # 省略可（未指定ならモード別既定: tpe=1, vina=8, drift=60）
+grid_lut = false                 # true でグリッド構築のガウス項を高速化
 scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32) で精度トレードオフあり
 ```
 
@@ -352,6 +356,7 @@ scoring  = "grid"                # 既定。"direct" は直接原子間(SIMD f32
 | `n_runs` | モード別（下記） | 独立 run 数（網羅性）。**未指定時の既定は探索モードで変わる**: `tpe`=1（dock/screen 共通・局所チェーンで restart 代替）、`vina`=8、`drift`=60。`vina` の n_runs は AutoDock Vina の exhaustiveness に対応（Vina 既定=8）。`drift` は軽い run の best-of-N なので既定 60。明示指定すればモードに依らずその値を使う（vina で大きな値を指定すると Vina の n_runs/8 倍遅くなる）。**tpe は局所チェーンで restart を代替するため n_runs が小さい**。より網羅的に探索したいなら config で `n_runs` を上げる。 |
 | `n_steps` | 0 | per-run の MC ステップ数。**0=自動**（可動原子数×torsion 上限で算出）。 |
 | `scoring` | `"grid"` | 探索の分子間評価。`"grid"`=Vina グリッド補間（高速・**既定**）/ `"direct"`=直接原子間(SIMD)。 |
+| `grid_lut` | `false` | `true` でグリッド構築時のガウス 2 項を 64 KiB の表と 7 次多項式で近似する。`dock` と `screen` の `--grid-lut on` / `off` で上書きできる。`scoring="direct"` では無効。 |
 | `grid_margin` | 2.0 | grid 探索ボックスの余白（Å）。探索中に原子が箱外へはみ出しても正しいグリッド値を引く緩衝。小さいほど**構築が速く省メモリ**だが、箱の境界近傍に最適ポーズがある系では結果が悪化しうる。環境変数 `IST_GRID_MARGIN` で更に上書き可（デバッグ用）。 |
 | `search` | `"tpe"` | 探索モード。**`"tpe"`=既定**（共有 TPE の低予算プリセット, n_runs=1。下記）/ `"drift"`=ドリフト鎖 ILS（旧称 `standard`・決定論・高速）/ `"vina"`=Vina 忠実 MC（毎ステップ収束 BFGS）。`--search` で上書き可。**局所探索スキップはモードではなく `skip_local` が持つ**。 |
 | `skip_local` | モード別 | **局所探索スキップの方式。探索モードとは独立**。`false`=しない / `"qvina2"`=QuickVina2 由来のスキップを**全リガンド**に適用 / `"tpe_rigid"`=それを**剛直なリガンドに限って**適用（自由 torsion 数 < `tpe_skip_torsdof`）＝**`tpe` 専用**。未指定の既定は `tpe`=`"tpe_rigid"`、`drift`/`vina`=`false`。`--skip-local` で上書き可。`true` はどちらを指すか決まらないのでエラーにする。 |
@@ -510,6 +515,8 @@ n_runs  = 1        # 既定
 |---|---|---|
 | `prune_threshold` | 0.0 | seed の目的関数がこれを上回るクラスタは子を全スキップ（一括棄却）。 |
 | `local_iters` | 120 | 子分子の R 基 torsion 局所最適化の最大反復。 |
+
+`grid_lut` の実効値は実行ログの `Grid LUT` で確認できる。近似による丸め差で探索結果が変わる可能性があるため、再現実験ではこの設定もそろえる。分子内 LUT、最終精密化、最終採点、`score` の計算方法は変わらない。
 
 > **`grid` は既定なので明示は不要**。grid は受容体ポテンシャルをオンデマンドで補間し、探索を
 > 大幅高速化する（最終 polish と報告スコアは厳密 f64 のまま）。

@@ -94,9 +94,22 @@ impl Scorer {
         ligand_types: &[XsType],
         margin: f64,
     ) -> Self {
+        Self::new_grid_with_lut(receptor_full, center, size, ligand_types, margin, false)
+    }
+
+    /// グリッド生成時のガウス項だけを選択する。最終精密化は常に直接計算する。
+    pub fn new_grid_with_lut(
+        receptor_full: &[ScoredAtom],
+        center: Vec3,
+        size: Vec3,
+        ligand_types: &[XsType],
+        margin: f64,
+        grid_lut: bool,
+    ) -> Self {
         let (receptor, half) = Self::prune(receptor_full, center, size);
-        let mut grid =
-            VinaGrid::new(&receptor, center, size, GRID_SPACING, effective_grid_margin(margin));
+        let mut grid = VinaGrid::new_with_lut(
+            &receptor, center, size, GRID_SPACING, effective_grid_margin(margin), grid_lut,
+        );
         grid.ensure(ligand_types);
         Scorer {
             receptor,

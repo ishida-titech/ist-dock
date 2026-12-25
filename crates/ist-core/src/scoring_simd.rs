@@ -404,7 +404,7 @@ pub fn probe_energy_f64x4(
     az: f64,
 ) -> f64x4 {
     let dx = px - f64x4::splat(ax);
-    ProbeDistances::new(dx, py - ay, pz - az).energies(sum_radii, [(hyd_pair_s, hb_pair_s)])[0]
+    ProbeDistances::new(dx, py - ay, pz - az).energies::<1, false>(sum_radii, [(hyd_pair_s, hb_pair_s)])[0]
 }
 
 /// 受容体原子と連続する 4 格子点との距離。全半径グループで共有する。
@@ -427,7 +427,11 @@ impl ProbeDistances {
     }
 
     #[inline]
-    pub(crate) fn energies<const N: usize>(self, sum_radii: f64, factors: [(f64, f64); N]) -> [f64x4; N] {
+    pub(crate) fn energies<const N: usize, const LUT: bool>(
+        self,
+        sum_radii: f64,
+        factors: [(f64, f64); N],
+    ) -> [f64x4; N] {
         let zero = f64x4::ZERO;
         let two = f64x4::splat(2.0);
         let three = f64x4::splat(3.0);
@@ -443,10 +447,15 @@ impl ProbeDistances {
 
         let d = self.r - f64x4::splat(sum_radii);
 
-        let z1 = d * two;
-        let g1 = (zero - z1 * z1).exp();
-        let z2 = (d - three) * half_lo;
-        let g2 = (zero - z2 * z2).exp();
+        let gauss = if LUT {
+            crate::grid_lut::gaussian(d)
+        } else {
+            let z1 = d * two;
+            let g1 = (zero - z1 * z1).exp();
+            let z2 = (d - three) * half_lo;
+            let g2 = (zero - z2 * z2).exp();
+            w_g1 * g1 + w_g2 * g2
+        };
         let rep = d.cmp_lt(zero).blend(d * d, zero);
         // hydrophobic / hbond のペア係数は原子・型で決まるスカラ（全レーン共通）。
         let hv = d
@@ -456,7 +465,7 @@ impl ProbeDistances {
             .cmp_le(neg_07)
             .blend(f64x4::ONE, d.cmp_ge(zero).blend(zero, d * neg_inv_07));
 
-        let shared = w_g1 * g1 + w_g2 * g2 + w_rep * rep;
+        let shared = gauss + w_rep * rep;
         factors.map(|(hyd, hb)| {
             let value = shared + w_hyd * hv * f64x4::splat(hyd) + w_hb * hbv * f64x4::splat(hb);
             self.mask.blend(value, zero)

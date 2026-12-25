@@ -137,12 +137,24 @@ impl ScreenReport {
 
 /// ライブラリ（in-RAM `Library` / streaming `BinaryLibrary`）をスクリーニングする。
 pub fn screen<S: ClusterSource>(receptor: &[ScoredAtom], src: &S, params: &ScreenParams) -> ScreenReport {
+    screen_with_grid_lut(receptor, src, params, false)
+}
+
+/// 共有ボックスとクラスタ個別ボックスに共通のグリッド計算法を指定する。
+pub fn screen_with_grid_lut<S: ClusterSource>(
+    receptor: &[ScoredAtom],
+    src: &S,
+    params: &ScreenParams,
+    grid_lut: bool,
+) -> ScreenReport {
     // 既定ボックス（pocket 未指定クラスタ用）のスコアラを **1 度だけ**構築して共有する。grid マップは
     // (受容体, ボックス, 型) のみに依存＝全 pocket 未指定クラスタで同一なので、クラスタ毎の再構築を避ける。
     // pocket 指定クラスタは process_cluster 内でローカル構築（フォールバック）。出力はビット一致・決定的。
     let shared: Option<Scorer> = src.has_default_box().then(|| {
         if params.use_grid {
-            Scorer::new_grid(receptor, params.center, params.size, &src.shared_xs_types(), params.grid_margin)
+            Scorer::new_grid_with_lut(
+                receptor, params.center, params.size, &src.shared_xs_types(), params.grid_margin, grid_lut,
+            )
         } else {
             Scorer::new(receptor, params.center, params.size)
         }
@@ -154,7 +166,7 @@ pub fn screen<S: ClusterSource>(receptor: &[ScoredAtom], src: &S, params: &Scree
     // 逐次化するより速い（内側逐次化は実測で ~30% 遅く、末尾で遊休スレッドが増える。計測で確認済み）。
     let per_cluster: Vec<(ClusterOutcome, Vec<ScoredEntry>)> = (0..src.n_clusters())
         .into_par_iter()
-        .map(|i| process_cluster(receptor, &src.cluster(i), params, shared.as_ref()))
+        .map(|i| process_cluster(receptor, &src.cluster(i), params, shared.as_ref(), grid_lut))
         .collect();
 
     let mut entries = Vec::new();
@@ -185,13 +197,20 @@ fn shared_xs_types(lib: &Library) -> Vec<ist_core::atom_types::XsType> {
 
 /// 1 クラスタ専用のローカルスコアラを構築する（pocket 指定クラスタ用フォールバック）。
 /// grid 時は当該クラスタの seed＋子の型のみマップ生成。
-fn build_local(receptor: &[ScoredAtom], center: Vec3, size: Vec3, params: &ScreenParams, cluster: &Cluster) -> Scorer {
+fn build_local(
+    receptor: &[ScoredAtom],
+    center: Vec3,
+    size: Vec3,
+    params: &ScreenParams,
+    cluster: &Cluster,
+    grid_lut: bool,
+) -> Scorer {
     if params.use_grid {
         let mut types: Vec<_> = cluster.seed.molecule.scored_atoms().iter().map(|a| a.xs).collect();
         for child in &cluster.children {
             types.extend(child.molecule.scored_atoms().iter().map(|a| a.xs));
         }
-        Scorer::new_grid(receptor, center, size, &types, params.grid_margin)
+        Scorer::new_grid_with_lut(receptor, center, size, &types, params.grid_margin, grid_lut)
     } else {
         Scorer::new(receptor, center, size)
     }
@@ -204,6 +223,7 @@ fn process_cluster(
     cluster: &Cluster,
     params: &ScreenParams,
     shared: Option<&Scorer>,
+    grid_lut: bool,
 ) -> (ClusterOutcome, Vec<ScoredEntry>) {
     // ポケット（探索ボックス）はクラスタ指定 > 既定。
     let (center, size) = match &cluster.pocket {
@@ -218,7 +238,7 @@ fn process_cluster(
     let scorer: &Scorer = match shared {
         Some(s) if cluster.pocket.is_none() => s,
         _ => {
-            local = build_local(receptor, center, size, params, cluster);
+            local = build_local(receptor, center, size, params, cluster, grid_lut);
             &local
         }
     };
@@ -471,6 +491,20 @@ TORSDOF 0
             assert_eq!(a.compound_id, b.compound_id);
             assert_eq!(a.total_score.to_bits(), b.total_score.to_bits(), "score差: {a:?} vs {b:?}");
             assert_eq!(a.e_inter.to_bits(), b.e_inter.to_bits());
+        }
+    }
+
+    #[test]
+    fn grid_lut_matches_for_shared_and_local_boxes() {
+        let r = receptor();
+        let mut p = params();
+        p.keep_poses = true;
+        let expected = screen(&r, &library(None, 2), &p);
+        let pocket = Pocket { center: [0.0; 3], size: [12.0; 3] };
+        for location in [None, Some(pocket)] {
+            let report = screen_with_grid_lut(&r, &library(location, 2), &p, true);
+            assert_eq!(ranking_tsv(&report), ranking_tsv(&expected));
+            assert_eq!(poses_pdbqt(&report, 2), poses_pdbqt(&expected, 2));
         }
     }
 

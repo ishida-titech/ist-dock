@@ -4,7 +4,7 @@
 
 Scores match `vina --score_only` to within `<1e-2`. Every run is **bit-for-bit reproducible** for a given seed.
 
-> Status: research software, `v1.1.1`. Full manual: `MANUAL.md` (written in Japanese).
+> Status: research software, `v1.1.2`. Full manual: `MANUAL.md` (written in Japanese).
 
 ---
 
@@ -51,6 +51,8 @@ ist-dock screen run.toml receptor.pdbqt library.toml --out ranking.tsv
 
 `library.toml` lists the ligands. Each entry may be a standalone molecule (a "singleton" cluster = independent full docking) or a scaffold cluster with a seed + children. See `MANUAL.md` §2.3.
 
+For `dock` and `screen`, use `--grid-lut on` to speed up grid construction with a 64 KiB lookup table for the Gaussian terms. Use `--grid-lut off` to restore direct evaluation of those terms (the default). The CLI overrides `[run] grid_lut`. The approximation can change rounding during search. It leaves direct scoring and final refinement unchanged.
+
 ### Minimal `run.toml`
 
 ```toml
@@ -61,6 +63,7 @@ size   = [22.5, 22.5, 22.5]    # search box side lengths (Å)
 [run]
 seed    = 42
 search  = "tpe"                # default search mode
+grid_lut = false               # opt in with true or --grid-lut on
 scoring = "grid"               # "grid" (precomputed, recommended) or "direct"
 ```
 

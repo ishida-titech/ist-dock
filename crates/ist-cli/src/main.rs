@@ -14,7 +14,7 @@ use ist_core::geometry::{self, Vec3};
 use ist_core::scoring::{self, intermolecular_terms};
 use ist_dock::energy::Scorer;
 use ist_dock::ligand::LigandModel;
-use ist_dock::screen::{ranking_tsv, screen, ScreenParams};
+use ist_dock::screen::{ranking_tsv, screen_with_grid_lut, ScreenParams};
 use ist_dock::search::{auto_n_steps_for, dock, RankingKeys, SearchKind, SearchParams};
 use ist_io::{config, library, pdbqt};
 
@@ -82,6 +82,9 @@ enum Command {
         /// Default: config `skip_cos` (0.90). Minor/advanced option; hidden from --help.
         #[arg(long, alias = "qvina-cos", hide = true)]
         skip_cos: Option<f64>,
+        /// Use a 64 KiB Gaussian lookup table to build grids. Overrides [run] grid_lut (default off).
+        #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+        grid_lut: Option<bool>,
         /// Search algorithm: tpe (default) | drift | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
@@ -128,6 +131,9 @@ enum Command {
         /// Pin worker threads to physical cores for stabler timing (Linux only; no-op elsewhere).
         #[arg(long)]
         pin_threads: bool,
+        /// Use a 64 KiB Gaussian lookup table to build grids. Overrides [run] grid_lut (default off).
+        #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+        grid_lut: Option<bool>,
         /// Search algorithm: tpe (default) | drift | vina. See MANUAL.md for details.
         #[arg(long, value_parser = parse_search_mode)]
         search: Option<config::SearchMode>,
@@ -189,12 +195,13 @@ fn main() -> Result<()> {
             skip_cos,
             search,
             skip_local,
+            grid_lut,
             ranking,
             seed,
             trace,
         } => cmd_dock(
             &receptor, &ligand, native.as_deref(), &config, out.as_deref(), local_only, skip_cos,
-            search, skip_local, ranking, seed, trace,
+            search, skip_local, grid_lut, ranking, seed, trace,
         ),
         Command::Screen {
             receptor,
@@ -206,6 +213,7 @@ fn main() -> Result<()> {
             pin_threads,
             search,
             skip_local,
+            grid_lut,
             ranking,
         } => cmd_screen(
             &receptor,
@@ -217,6 +225,7 @@ fn main() -> Result<()> {
             pin_threads,
             search,
             skip_local,
+            grid_lut,
             ranking,
         ),
         Command::Pack { manifest, out } => cmd_pack(&manifest, &out),
@@ -604,6 +613,7 @@ fn cmd_screen(
     pin_threads: bool,
     search: Option<config::SearchMode>,
     skip_local_override: Option<config::SkipLocal>,
+    grid_lut: Option<bool>,
     ranking: Option<config::Ranking>,
 ) -> Result<()> {
     setup_thread_pinning(pin_threads);
@@ -627,6 +637,7 @@ fn cmd_screen(
 
     let mode = search.unwrap_or(cfg.run.search);
     let use_grid = cfg.run.scoring == config::Scoring::Grid;
+    let grid_lut = use_grid && grid_lut.unwrap_or(cfg.run.grid_lut);
     let params = ScreenParams {
         center,
         size,
@@ -658,6 +669,7 @@ fn cmd_screen(
     println!("{:<30} : {}", "Local-search skip", skip_local_banner(params.search.skip_local));
     println!("{:<30} : {}", "Pose ranking (seed)", ranking_banner(params.search.ranking));
     println!("{:<30} : {:?}", "Scoring backend", cfg.run.scoring);
+    println!("{:<30} : {}", "Grid LUT", if grid_lut { "on" } else { "off" });
     println!("{:<30} : {:.3}, {:.3}, {:.3}", "Search box center (x,y,z)", c[0], c[1], c[2]);
     println!("{:<30} : {:.3}, {:.3}, {:.3}", "Search box size (x,y,z)", sz[0], sz[1], sz[2]);
     println!("{:<30} : {:.4}", "Prune threshold", params.prune_threshold);
@@ -681,12 +693,12 @@ fn cmd_screen(
     let report = if is_binary {
         let src = ist_io::library_bin::BinaryLibrary::open(library_path)
             .with_context(|| format!("failed to open binary library: {}", library_path.display()))?;
-        screen(&rec_scored, &src, &params)
+        screen_with_grid_lut(&rec_scored, &src, &params, grid_lut)
     } else {
         let (lib, skips) = library::load_lenient(library_path)
             .with_context(|| format!("failed to load library: {}", library_path.display()))?;
         skipped = skips;
-        screen(&rec_scored, &lib, &params)
+        screen_with_grid_lut(&rec_scored, &lib, &params, grid_lut)
     };
 
     let out_path = out.map(PathBuf::from).unwrap_or_else(|| {
@@ -742,6 +754,7 @@ fn cmd_dock(
     skip_cos: Option<f64>,
     search: Option<config::SearchMode>,
     skip_local_override: Option<config::SkipLocal>,
+    grid_lut: Option<bool>,
     ranking: Option<config::Ranking>,
     seed: Option<u64>,
     trace: Option<PathBuf>,
@@ -807,9 +820,10 @@ fn cmd_dock(
 
     // スコアリング・バックエンド（direct=SIMD 直接 / grid=Vina グリッド）。
     let use_grid = cfg.run.scoring == config::Scoring::Grid;
+    let grid_lut = use_grid && grid_lut.unwrap_or(cfg.run.grid_lut);
     let scorer = if use_grid {
         let lig_types: Vec<_> = lig_mol.scored_atoms().iter().map(|a| a.xs).collect();
-        Scorer::new_grid(&rec_scored, center, size, &lig_types, cfg.run.grid_margin)
+        Scorer::new_grid_with_lut(&rec_scored, center, size, &lig_types, cfg.run.grid_margin, grid_lut)
     } else {
         Scorer::new(&rec_scored, center, size)
     };
@@ -849,6 +863,7 @@ fn cmd_dock(
     println!();
     println!("{:<30} : {}", "Search mode", search_mode_label(params.kind));
     println!("{:<30} : {:?}", "Scoring backend", cfg.run.scoring);
+    println!("{:<30} : {}", "Grid LUT", if grid_lut { "on" } else { "off" });
     println!("{:<30} : {:.3}, {:.3}, {:.3}", "Search box center (x,y,z)", c[0], c[1], c[2]);
     println!("{:<30} : {:.3}, {:.3}, {:.3}", "Search box size (x,y,z)", sz[0], sz[1], sz[2]);
     println!("{:<30} : {}", "Receptor atoms in box", scorer.receptor_atoms());
@@ -1257,4 +1272,30 @@ fn cmd_score(
     println!("Vina effective num_tors (affinity divisor): {num_tors}");
     println!("Estimated Free Energy of Binding        : {affinity:.5} kcal/mol");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_lut_override_for_dock_and_screen() {
+        for cmd in ["dock", "screen"] {
+            let args = ["ist-dock", cmd, "run.toml", "receptor.pdbqt", "input"];
+            for (extra, expected) in [
+                (&[][..], None),
+                (&["--grid-lut", "on"][..], Some(true)),
+                (&["--grid-lut", "off"][..], Some(false)),
+            ] {
+                let cli = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
+                match cli.command {
+                    Command::Dock { grid_lut, .. } | Command::Screen { grid_lut, .. } => {
+                        assert_eq!(grid_lut, expected);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert!(Cli::try_parse_from(args.into_iter().chain(["--grid-lut", "typo"])).is_err());
+        }
+    }
 }
