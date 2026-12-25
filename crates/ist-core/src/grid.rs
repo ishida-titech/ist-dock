@@ -15,7 +15,7 @@ use wide::f64x4;
 use crate::atom_types::XsType;
 use crate::geometry::Vec3;
 use crate::scoring::{pair_factors, pair_sum_radii, ScoredAtom, CUTOFF};
-use crate::scoring_simd::probe_energy_f64x4;
+use crate::scoring_simd::probe_energies_f64x4;
 
 /// 1 つのリガンド XS 型に対する 3D エネルギーマップ（f32、行優先 [ix + nx*(iy + ny*iz)]）。
 #[derive(Debug, Clone)]
@@ -160,34 +160,70 @@ impl VinaGrid {
 
     /// 指定型のマップを（未生成なら）構築する。探索の並列実行前に呼ぶこと。
     pub fn ensure(&mut self, types: &[XsType]) {
+        if types.iter().all(|t| self.maps[t.index()].is_some()) {
+            return;
+        }
+        // 通常半径が同じでも金属配位の補正で半径和が異なることがある。
+        // 実際に受容体に含まれる型について半径和が完全に一致するときだけ同時に処理する。
+        let mut present = [false; XsType::COUNT];
+        for a in &self.receptor {
+            present[a.xs.index()] = true;
+        }
+        let mut groups: Vec<Vec<XsType>> = Vec::new();
+        let mut seen = [false; XsType::COUNT];
         for &t in types {
-            let i = t.index();
-            if self.maps[i].is_none() {
-                self.maps[i] = Some(self.build_map(t));
+            if self.maps[t.index()].is_some() || seen[t.index()] {
+                continue;
+            }
+            seen[t.index()] = true;
+            // 同時に持つ f64 の作業面を 4 枚までに制限する。
+            let group = groups.iter_mut().find(|g| {
+                g.len() < 4 && XsType::ALL.iter().all(|&r| {
+                    !present[r.index()] || pair_sum_radii(g[0], r) == pair_sum_radii(t, r)
+                })
+            });
+            if let Some(g) = group {
+                g.push(t);
+            } else {
+                groups.push(vec![t]);
+            }
+        }
+        for group in groups {
+            match group.as_slice() {
+                &[a] => self.install([a]),
+                &[a, b] => self.install([a, b]),
+                &[a, b, c] => self.install([a, b, c]),
+                &[a, b, c, d] => self.install([a, b, c, d]),
+                _ => unreachable!(),
             }
         }
     }
 
-    /// 型 `t` のマップを構築する（AutoGrid 流**スキャッタ**＋SIMD）。
-    ///
-    /// 格子点ごとに近傍を集める（gather）のでなく、**受容体原子ごとにカットオフ球内の格子点行（x 連続）へ寄与を
-    /// 加算**する。x 連続 4 点を `probe_energy_f64x4`（f64x4, 値のみ）で一括評価し、ギャザーの materialize を避けて
-    /// `exp` を 4 レーンで回す。z スライス単位で rayon 並列＝スライスごとに独立の f64 アキュムレータへ加算するので
-    /// 書き込み競合なし。**f64 で合算**するため、現行の「点ごと f64 和→f32 キャスト」と加算順のみ差（~1e-16）＝
-    /// f32 格納後はビット一致（＝精度中立）。カットオフ・ペア集合は gather と同一（`r²<CUTOFF²`）。
-    /// 前提: AVX2（`.cargo/config.toml` の `x86-64-v3`）。
-    fn build_map(&self, t: XsType) -> GridMap {
+    fn install<const N: usize>(&mut self, types: [XsType; N]) {
+        for (t, map) in types.into_iter().zip(self.build_maps(types)) {
+            self.maps[t.index()] = Some(map);
+        }
+    }
+
+    /// 半径和の等しい型をまとめて構築する。受容体原子ごとにカットオフ球内の格子点へ
+    /// x 方向 4 点ずつ寄与を加算し、同じ z 面の全型を 1 タスクで処理する。
+    /// 型ごとに受容体原子の加算順を保ち、f64 で合算した後に f32 へ変換する。
+    fn build_maps<const N: usize>(&self, types: [XsType; N]) -> [GridMap; N] {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         let (ox, oy, oz) = (self.origin.x, self.origin.y, self.origin.z);
         let sp = self.spacing;
         let cutoff2 = CUTOFF * CUTOFF;
-        // プローブ型（格子の対象 XS 型）のスカラ属性。
         let receptor = &self.receptor;
-        let mut data = vec![0.0f32; nx * ny * nz];
-        data.par_chunks_mut(nx * ny).enumerate().for_each(|(iz, slice)| {
+        let mut data: [Vec<f32>; N] = std::array::from_fn(|_| vec![0.0; nx * ny * nz]);
+        // 出力は型別に連続のまま、同じ z のスライスを 1 つのタスクに渡す。
+        let mut chunks = data.each_mut().map(|v| v.chunks_exact_mut(nx * ny));
+        let planes: Vec<[_; N]> = (0..nz)
+            .map(|_| std::array::from_fn(|i| chunks[i].next().unwrap()))
+            .collect();
+        planes.into_par_iter().enumerate().for_each(|(iz, slices)| {
             let pz = oz + iz as f64 * sp;
             // このスライス専用の f64 アキュムレータ（現行の点ごと f64 和と同じ精度）。
-            let mut acc = vec![0.0f64; nx * ny];
+            let mut acc: [Vec<f64>; N] = std::array::from_fn(|_| vec![0.0; nx * ny]);
             for a in receptor.iter() {
                 let (ax, ay, az) = (a.pos.x, a.pos.y, a.pos.z);
                 let dz = pz - az;
@@ -196,9 +232,9 @@ impl VinaGrid {
                     continue; // この z はこの原子のカットオフ球外
                 }
                 // 半径の和はここで決める（金属が受容原子と対になるときの差し替えを含む。段 110）。
-                let sum_radii = pair_sum_radii(t, a.xs);
+                let sum_radii = pair_sum_radii(types[0], a.xs);
                 // 疎水・水素結合のペア係数も scoring 側で決める（金属の対照切り替えを含む）。
-                let (hyd_pair, hb_pair) = pair_factors(t, a.xs);
+                let factors = types.map(|t| pair_factors(t, a.xs));
                 let rxy = rxy2.sqrt();
                 let iy_lo = (((ay - rxy - oy) / sp).floor() as isize).max(0);
                 let iy_hi = (((ay + rxy - oy) / sp).ceil() as isize).min(ny as isize - 1);
@@ -220,32 +256,34 @@ impl VinaGrid {
                     while ix <= ix_hi {
                         let x0 = ox + ix as f64 * sp;
                         let pxv = f64x4::new([x0, x0 + sp, x0 + 2.0 * sp, x0 + 3.0 * sp]);
-                        let vals = probe_energy_f64x4(
-                            pxv, py, pz, sum_radii, hyd_pair, hb_pair, ax, ay, az,
-                        )
-                        .to_array();
-                        // カットオフ外レーンは 0。ix_hi を超えるレーンは書かない（範囲外・OOB 防止）。
-                        let mut lane = 0usize;
-                        while lane < 4 && ix + lane as isize <= ix_hi {
-                            acc[row + (ix as usize + lane)] += vals[lane];
-                            lane += 1;
+                        let dx = pxv - f64x4::splat(ax);
+                        let vals = probe_energies_f64x4(dx, dy, dz, sum_radii, factors);
+                        for k in 0..N {
+                            let lanes = vals[k].to_array();
+                            let mut lane = 0usize;
+                            while lane < 4 && ix + lane as isize <= ix_hi {
+                                acc[k][row + ix as usize + lane] += lanes[lane];
+                                lane += 1;
+                            }
                         }
                         ix += 4;
                     }
                 }
             }
-            for (dst, &v) in slice.iter_mut().zip(acc.iter()) {
-                *dst = v as f32;
+            for (slice, values) in slices.into_iter().zip(acc) {
+                for (dst, v) in slice.iter_mut().zip(values) {
+                    *dst = v as f32;
+                }
             }
         });
-        GridMap {
+        data.map(|data| GridMap {
             origin: self.origin,
             spacing: self.spacing,
             nx,
             ny,
             nz,
             data,
-        }
+        })
     }
 
     /// 型 `t` のマップ（`ensure` 済み前提）。
@@ -296,6 +334,44 @@ mod tests {
             atom(-1.5, 2.0, 1.0, XsType::NitrogenD),
             atom(1.0, -2.0, 2.0, XsType::CarbonP),
         ]
+    }
+
+    #[test]
+    fn grouped_maps_match_individual_maps() {
+        let rec: Vec<_> = XsType::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| atom(i as f64 * 0.33 - 3.0, 0.7, -0.3, t))
+            .collect();
+        // カットオフと x 方向の SIMD の端数を含める。
+        let mut all = VinaGrid::new(&rec, Vec3::zeros(), Vec3::new(18.0, 5.0, 3.0), 0.375, 0.0);
+        let mut separate = all.clone();
+        all.ensure(&XsType::ALL);
+        for t in XsType::ALL {
+            separate.ensure(&[t, t]);
+            let expected = &separate.map(t).data;
+            let actual = &all.map(t).data;
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{t:?} node {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_can_extend_a_partial_group() {
+        use XsType::{NitrogenA, NitrogenD, NitrogenDA, NitrogenP};
+        let mut grid = VinaGrid::new(&receptor(), Vec3::zeros(), Vec3::repeat(4.0), 0.375, 0.5);
+        let mut all = grid.clone();
+        let types = [NitrogenA, NitrogenD, NitrogenDA, NitrogenP];
+        all.ensure(&types);
+        grid.ensure(&[NitrogenD]);
+        let first = grid.map(NitrogenD).data.as_ptr();
+        grid.ensure(&[NitrogenA, NitrogenD, NitrogenP, NitrogenA, NitrogenDA]);
+        assert_eq!(grid.map(NitrogenD).data.as_ptr(), first);
+        for t in types {
+            assert_eq!(grid.map(t).data, all.map(t).data, "{t:?}");
+        }
     }
 
     #[test]
