@@ -96,14 +96,15 @@ pub enum AdType {
     /// 幾何には残す。tungsten ではなく水（AutoDock/meeko 慣例）。
     Water,
     /// マクロ環グルーダミー（meeko の `G0`..`G9`）。切断した環の閉環を表す擬似原子で
-    /// 相手の実炭素位置に重なる。Vina 同様**スコアからは除外**（相互作用ゼロ）。
+    /// 相手の実炭素位置に重なる。非結合項には入れず、閉環拘束だけに使う。
     /// 元素は炭素扱い（重なる炭素を誤って極性炭素に分類させないため）。
     Glue,
 }
 
 /// `CG0`..`CG9`（meeko マクロ環の実炭素＝グルー炭素ラベル）か。脂肪族炭素として採点する。
-fn is_glue_carbon(s: &str) -> bool {
-    s.len() > 2 && s.starts_with("CG") && s[2..].bytes().all(|b| b.is_ascii_digit())
+pub fn glue_carbon_id(s: &str) -> Option<&str> {
+    s.strip_prefix("CG")
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `G0`..`G9`（meeko マクロ環の閉環ダミー）か。スコア除外する。
@@ -203,7 +204,7 @@ impl AdType {
             "Mg" | "MG" | "Mn" | "MN" | "Ca" | "CA" | "Fe" | "FE" | "Cu"
             | "CU" | "Na" | "K" | "Hg" | "HG" | "Ni" | "NI" | "Co" | "CO" | "Cd"
             | "CD" | "V" | "MO" => AdType::Metal,
-            _ if is_glue_carbon(s) => AdType::C,
+            _ if glue_carbon_id(s).is_some() => AdType::C,
             _ if is_glue_dummy(s) => AdType::Glue,
             // Vina 型集合に無い型は元素推定で最寄りの既知型へフォールバック（クラッシュしない）。
             // 元素すら不明なら Err（screen はリガンドをスキップ、単発 dock は明確エラー）。

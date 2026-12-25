@@ -979,17 +979,21 @@ fn cmd_dock(
         // 座標が PDBQT の 8 桁欄を溢れて arm 全体が落ちた）。罰則は二乗で C¹ なので
         // 有限差分の最小化と整合する。2026-11-11 段 78。
         let objective = |c: &ist_dock::ligand::Conformation| {
-            scorer.score(&lig.scored_atoms(c))
+            let pos = lig.world_coords(c);
+            scorer.score(&lig.scored_atoms_at(&pos)) + lig.closure_energy(&pos)
         };
         let start = ist_dock::ligand::Conformation::identity(lig.n_torsions());
         let free = ist_dock::optimizer::all_dofs(start.dim());
-        let r = ist_dock::optimizer::minimize_free_fd(start, &objective, 200, &free);
+        let r = lig.minimize_final(start, &free, |c, dofs| {
+            ist_dock::optimizer::minimize_free_fd(c, &objective, 200, dofs)
+        });
         // --local-only は探索しないので特徴量は 1 件のクラスタ扱い（大きさ 1 / run 1）。
-        let atoms = lig.scored_atoms(&r.conf);
+        let pos = lig.world_coords(&r.conf);
+        let atoms = lig.scored_atoms_at(&pos);
         let features = ist_dock::search::PoseFeatures {
             search_key: r.energy,
             exact_inter: scorer.intermolecular(&atoms),
-            exact_intra: lig.intramolecular(&atoms, f64::INFINITY),
+            exact_intra: lig.intramolecular(&atoms, f64::INFINITY) + lig.closure_energy(&pos),
             objective: r.energy,
             cluster_size: 1,
             n_runs_hit: 1,
@@ -1004,9 +1008,8 @@ fn cmd_dock(
 
     let best = &modes[0];
     // 内訳は最良モードで。
-    let final_atoms = lig.scored_atoms(&best.conf);
-    let e_inter = scorer.intermolecular(&final_atoms);
-    let e_intra = lig.intramolecular(&final_atoms, f64::INFINITY);
+    let e_inter = best.features.exact_inter;
+    let e_intra = best.features.exact_intra;
     // Vina 互換の最終スコア（affinity）= 分子間項に torsion 補正を掛けたもの。
     // 順位付け・スクリーニングはこの値を使う（生 intermolecular はサイズ依存で識別力が落ちる）。
     // num_tors は Vina 1.2 の実効回転結合数（末端基は 0.5, TORSDOF ではない）。
@@ -1182,7 +1185,7 @@ fn cmd_score(
     // 分子内エネルギー（上限なし＝厳密）。AutoDock Vina の `--score_only` の
     // "(2) Final Total Internal Energy" と**定義が一致しているかを外から確かめるため**に出す
     // （段 88。vina モードの忠実さの検証に使う）。採点そのものには影響しない。
-    let e_intra = model.intramolecular(&lig_atoms, f64::INFINITY);
+    let e_intra = model.intramolecular(&lig_atoms, f64::INFINITY) + model.closure_energy(model.ref_coords());
     let affinity = scoring::apply_torsion_correction(e_inter, num_tors);
 
     print_header("score: Vina-compatible scoring of a fixed pose (no search)");

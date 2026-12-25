@@ -33,10 +33,9 @@ struct EvalScratch {
     force: Vec<Vec3>,
     /// 直近に評価した conformation の scored 原子 world 座標（RMSD クラスタリングの再計算回避用）。
     scored_pos: Vec<Vec3>,
-    /// 直近に評価した conformation の**分子間項（inter, box 込み）**。ポーズの保持・順位付けを
-    /// Vina 流 affinity（inter 基準）で行うためのランクキー。箱内では box=0 なので純 inter に一致。
-    /// MC 受理・BFGS は full objective（inter+intra）を使い続ける（力学は不変）。
-    inter: f64,
+    /// 候補保持用。既定は分子間項（箱の罰則込み）＋閉環拘束。
+    /// rank_by_objective なら MC 受理・BFGS と同じ全目的関数。
+    search_key: f64,
     /// このバッファで行ったエネルギー評価回数（value/value_grad 呼び出し数）。探索アルゴリズムの
     /// 仕事量を計測し drift/vina モードを比較するための診断カウンタ。
     evals: u64,
@@ -79,7 +78,7 @@ fn eval_value_grad(
     } else {
         scorer.value_and_force(&s.atoms, &mut s.force, cap)
     };
-    s.inter = e; // 順位付け用に分子間項を控える（intra 加算前。箱内 box=0）。
+    s.search_key = e; // 順位付け用に分子間項を控える（intra 加算前。箱内 box=0）。
     let intra_cap = intra_cap(exact, cap);
     // 探索（!exact）は LUT 版、polish（exact）は厳密版（出力の厳密性を保つ）。
     e += if exact {
@@ -88,6 +87,12 @@ fn eval_value_grad(
         lig.intramolecular_fast_value_grad(&s.atoms, &mut s.force, intra_cap)
     };
     lig.dof_gradient_into(c, &s.pos, &s.world_axis, &s.world_pivot, &s.force, out);
+    // 閉環は通常の分子内項と異なり、inter 基準の候補保持でも開環を優遇しない。
+    if !lig.glue.is_empty() {
+        let closure = lig.closure_value_grad(&s.pos, &s.world_axis, &s.world_pivot, out);
+        e += closure;
+        s.search_key += closure;
+    }
     // ねじれポテンシャル（A-2）。原子座標を経由しないので、**DOF 勾配が出来た後**に
     // torsion 成分（`out[6 + k]`）へ直接足す。係数 0（既定）なら何もしない。
     // `torsion_polish_only` のときは大域探索（`!exact`）では足さず、polish（`exact`）だけで足す。
@@ -95,9 +100,9 @@ fn eval_value_grad(
         e += lig.torsional_value_grad(c, out);
     }
     // 順位キーを全目的関数にする設定（段 101）。各 run の候補保持（`cluster_insert`）は
-    // `s.inter` を読むので、ここで全目的関数に置き換える。既定では分子間（＋箱の罰則＋水）のまま。
+    // `s.search_key` を読むので、ここで全目的関数に置き換える。
     if lig.rank_by_objective() {
-        s.inter = e;
+        s.search_key = e;
     }
     e
 }
@@ -246,7 +251,7 @@ impl Default for SearchParams {
 /// エネルギー以外の量も同じ枠で扱えるようにしてある。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PoseFeatures {
-    /// **探索時**の順位キー（run 内プールが持つ inter）。polish 前の値。
+    /// **探索時**の順位キー（閉環拘束を含む）。polish 前の値。
     pub search_key: f64,
     /// polish 後の**厳密** inter（分子間項、cap 無し）。
     pub exact_inter: f64,
@@ -581,12 +586,15 @@ pub fn dock_constrained(
     let polished: Vec<(Conformation, PoseFeatures)> = reps
         .into_iter()
         .map(|rep| {
-            let r = minimize_free(rep.conf, &exact_value_grad, params.polish_iters, &free_dofs);
-            let atoms = lig.scored_atoms(&r.conf);
+            let r = lig.minimize_final(rep.conf, &free_dofs, |start, free| {
+                minimize_free(start, &exact_value_grad, params.polish_iters, free)
+            });
+            let pos = lig.world_coords(&r.conf);
+            let atoms = lig.scored_atoms_at(&pos);
             let f = PoseFeatures {
                 search_key: rep.key,
                 exact_inter: scorer.intermolecular(&atoms),
-                exact_intra: lig.intramolecular(&atoms, f64::INFINITY),
+                exact_intra: lig.intramolecular(&atoms, f64::INFINITY) + lig.closure_energy(&pos),
                 objective: r.energy,
                 cluster_size: rep.size,
                 n_runs_hit: rep.runs,
@@ -808,7 +816,7 @@ fn single_run(
     let mut pool: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
     let (cur_pos, cur_inter) = {
         let g = scratch_g.borrow();
-        (g.scored_pos.clone(), g.inter)
+        (g.scored_pos.clone(), g.search_key)
     };
     cluster_insert(&mut pool, cur.conf.clone(), cur_inter, cur_pos, params.min_rmsd, pool_cap);
 
@@ -883,7 +891,7 @@ fn single_run(
         let res = minimize_free(trial, &value_grad, step_iters, free_dofs);
         let (res_pos, res_inter) = {
             let g = scratch_g.borrow();
-            (g.scored_pos.clone(), g.inter)
+            (g.scored_pos.clone(), g.search_key)
         };
         cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
         if patience > 0 {
@@ -1017,7 +1025,7 @@ fn single_run_tpe(
         // pool 保持は inter キー、TPE 観測（下）は objective（探索地形の学習元）＝分離。
         let (res_pos, res_inter) = {
             let g = scratch_g.borrow();
-            (g.scored_pos.clone(), g.inter)
+            (g.scored_pos.clone(), g.search_key)
         };
         cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
         if trace {
@@ -1317,7 +1325,7 @@ fn single_search_tpe_shared(
         }
         let (res_pos, res_inter) = {
             let g = scratch_g.borrow();
-            (g.scored_pos.clone(), g.inter)
+            (g.scored_pos.clone(), g.search_key)
         };
         cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
 
@@ -1337,7 +1345,7 @@ fn single_search_tpe_shared(
                 let cres = minimize_free(trial, &value_grad, local_iters, free_dofs);
                 let (c_pos, c_inter) = {
                     let g = scratch_g.borrow();
-                    (g.scored_pos.clone(), g.inter)
+                    (g.scored_pos.clone(), g.search_key)
                 };
                 cluster_insert(&mut pool, cres.conf.clone(), c_inter, c_pos, params.min_rmsd, pool_cap);
                 let accept = cres.energy < cur_e
@@ -1375,6 +1383,11 @@ fn single_search_tpe_shared(
     (reps, evals, trace_rec)
 }
 
+fn start_score(lig: &LigandModel, scorer: &Scorer, c: &Conformation, cap: f64) -> f64 {
+    let pos = lig.world_coords(c);
+    scorer.search_score(&lig.scored_atoms_at(&pos), cap) + lig.closure_energy(&pos)
+}
+
 /// 共有 TPE の探索的スタート: `contact_start` 同様に複数試行から選ぶが、選択基準に**未踏域カバレッジ**を
 /// 加える。`coverage_weight=0` なら純エネルギー基準（`contact_start` と同等）。>0 のとき
 /// `energy − coverage_weight × novelty`（novelty=既存観測への最小距離）を最小化する候補を選ぶ＝低エネルギーかつ
@@ -1402,7 +1415,7 @@ fn coverage_start<R: Rng>(
         c
     };
     let metric = |c: &Conformation| -> f64 {
-        let e = scorer.search_score(&lig.scored_atoms(c), cap);
+        let e = start_score(lig, scorer, c, cap);
         if coverage_weight > 0.0 && !obs.is_empty() {
             let v = tpe::vec_from_conf(reference, free_torsions, root_pivot, c);
             let nov = tpe::min_dist_to_obs(&v, obs, ang_scale);
@@ -1447,7 +1460,7 @@ fn contact_start<R: Rng>(
     };
     // grid は勾配場が滑らかなため少なめの試行で十分。direct は接触棄却が要るので多め。
     let n_tries = if uniform { 20 } else { 60 };
-    let energy = |c: &Conformation| scorer.search_score(&lig.scored_atoms(c), cap);
+    let energy = |c: &Conformation| start_score(lig, scorer, c, cap);
     let mut best_c = sample(rng);
     let mut best_e = energy(&best_c);
     for _ in 1..n_tries {
@@ -1565,6 +1578,28 @@ ATOM      3  O   LIG A   1       0.000   1.500   0.000  0.00  0.00    -0.300 OA
 ENDROOT
 TORSDOF 0
 ";
+
+    #[test]
+    fn macrocycle_restraint_affects_search_pool_and_polish_even_when_only_g_moves() {
+        let mol = pdbqt::parse_str(include_str!("../tests/data/ring.pdbqt")).unwrap();
+        let lig = LigandModel::new(&mol);
+        let scorer = Scorer::new(&[], Vec3::zeros(), Vec3::repeat(20.0));
+        let closed = Conformation::identity(lig.n_torsions());
+        let mut open = closed.clone();
+        open.torsions[4] = 0.8; // 切断端の CG は軸上。結合長を変えずに角度だけ壊す。
+        assert_eq!(lig.scored_positions(&open), lig.scored_positions(&closed));
+        let penalty = lig.closure_energy(&lig.world_coords(&open));
+        assert!(penalty > 10.0);
+        for exact in [false, true] {
+            let mut s = EvalScratch::default();
+            let mut grad = Vec::new();
+            let base = eval_value_grad(&lig, &scorer, &mut s, &closed, exact, 1.0, &mut grad);
+            let e = eval_value_grad(&lig, &scorer, &mut s, &open, exact, 1.0, &mut grad);
+            assert!((e - base - penalty).abs() < 1e-9);
+            assert_eq!(s.search_key, penalty);
+            assert!(grad[6 + 4] > 0.0);
+        }
+    }
 
     fn translated(base: &Conformation, dx: f64) -> Conformation {
         let mut c = base.clone();

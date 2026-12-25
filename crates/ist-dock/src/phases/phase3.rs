@@ -79,16 +79,20 @@ pub fn optimize_child(
         delta.intermolecular(&rgroup, receptor)
             + scorer.box_penalty(&atoms)
             + child.intramolecular(&atoms, f64::INFINITY)
+            + child.closure_energy(&pos)
     };
 
     // R 基 torsion（コアを動かさない torsion）のみ最適化（Δ目的関数は有限差分勾配）。
     let free = child.rgroup_torsions(core_atoms);
-    let res = minimize_free_fd(start, &objective, local_iters, &torsions_only(&free));
+    let res = child.minimize_final(start, &torsions_only(&free), |c, dofs| {
+        minimize_free_fd(c, &objective, local_iters, dofs)
+    });
 
     // 報告用に最終ポーズで分子間・分子内をフル計算する。
-    let final_atoms = child.scored_atoms(&res.conf);
+    let pos = child.world_coords(&res.conf);
+    let final_atoms = child.scored_atoms_at(&pos);
     let e_inter = scorer.intermolecular(&final_atoms);
-    let e_intra = child.intramolecular(&final_atoms, f64::INFINITY);
+    let e_intra = child.intramolecular(&final_atoms, f64::INFINITY) + child.closure_energy(&pos);
     ChildScore {
         conf: res.conf,
         e_inter,

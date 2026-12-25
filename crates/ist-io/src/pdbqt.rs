@@ -8,10 +8,10 @@
 //! M2 のポーズ再構成に使う。座標は PDB 固定カラム（31–54）、部分電荷と AutoDock 型は
 //! 行末の 2 トークンから取る。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use ist_core::atom_types::{assign_xs_type, AdType, Element};
+use ist_core::atom_types::{assign_xs_type, glue_carbon_id, AdType, Element};
 use ist_core::geometry::{distance, Vec3};
 use ist_core::scoring::ScoredAtom;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ use crate::IoError;
 
 /// 結合判定の許容係数: `dist < (cov_i + cov_j) * BOND_TOLERANCE` を結合とみなす。
 const BOND_TOLERANCE: f64 = 1.1;
+
+/// 精密化後に許容する CG–G のずれ（Å）。
+pub const GLUE_TOLERANCE: f64 = 0.05;
 
 /// PDBQT の 1 原子。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +55,10 @@ pub struct Molecule {
     pub atom_fragment: Vec<usize>,
     /// リガンドの可回転結合数（TORSDOF 行。受容体では 0）。
     pub torsdof: u32,
+    /// Meeko の閉環拘束 (実炭素, 相手側のダミー)。いずれも全原子インデックス。
+    /// ISTLIB01 の形式を保ち、バイナリ読み込み時は source_text から再構築する。
+    #[serde(skip)]
+    pub glue_pairs: Vec<(usize, usize)>,
 }
 
 impl Molecule {
@@ -82,7 +89,7 @@ impl Molecule {
         }
         let n = self.atoms.len();
         let heavy: Vec<usize> = (0..n)
-            .filter(|&i| self.atoms[i].ad.element() != Element::H)
+            .filter(|&i| self.atoms[i].ad != AdType::Glue && self.atoms[i].ad.element() != Element::H)
             .collect();
         // heavy_degree[i] = 原子 i の非水素共有結合隣接数（結合判定はパースと同一規則）。
         let mut heavy_degree = vec![0u32; n];
@@ -216,10 +223,17 @@ pub fn parse_str(text: &str) -> Result<Molecule, IoError> {
     // BRANCH の結合は (parent側serial, 自身側serial) を仮置きし、後で idx に解決する。
     let mut pending_bonds: Vec<(usize, u32, u32)> = Vec::new();
 
+    // CGn は AdType::C に正規化されるため、元のラベルで切断箇所ごとに集める。
+    let mut cuts: BTreeMap<&str, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     for line in text.lines() {
         if line.starts_with("ATOM") || line.starts_with("HETATM") {
-            let atom = parse_atom_line(line)?;
+            let (atom, label) = parse_atom_line(line)?;
             let idx = mol.atoms.len();
+            if atom.ad == AdType::Glue {
+                cuts.entry(&label[1..]).or_default().1.push(idx);
+            } else if let Some(id) = glue_carbon_id(label) {
+                cuts.entry(id).or_default().0.push(idx);
+            }
             serial_to_idx.insert(atom.serial, idx);
             let frag = *stack.last().unwrap();
             mol.fragments[frag].atoms.push(idx);
@@ -263,6 +277,23 @@ pub fn parse_str(text: &str) -> Result<Molecule, IoError> {
         mol.fragments[frag_id].bond = Some((from, to));
     }
 
+    // 各 G は同じ剛体片の CG から相手の CG へ伸びる。入力で重なる 2 対を
+    // 一度だけ決め、探索中に距離で対応を入れ替えない。原子順・serial には依存しない。
+    for (id, (carbons, dummies)) in cuts {
+        let (&[a, b], &[g, h]) = (carbons.as_slice(), dummies.as_slice()) else {
+            return Err(IoError::Pdbqt(format!("expected two CG{id} and two G{id} atoms")));
+        };
+        // 出力を再読込できるよう PDBQT の丸め誤差（各座標 ±0.0005 Å）を見込む。
+        let matches = |i: usize, j: usize| {
+            distance(&mol.atoms[i].pos, &mol.atoms[j].pos) <= GLUE_TOLERANCE + 0.002
+        };
+        let pairs = match (matches(a, g) && matches(b, h), matches(a, h) && matches(b, g)) {
+            (true, false) => [(a, g), (b, h)],
+            (false, true) => [(a, h), (b, g)],
+            _ => return Err(IoError::Pdbqt(format!("ambiguous or unclosed CG{id}/G{id} input"))),
+        };
+        mol.glue_pairs.extend(pairs);
+    }
     Ok(mol)
 }
 
@@ -314,7 +345,7 @@ fn parse_branch(rest: &str, line: &str) -> Result<(u32, u32), IoError> {
     }
 }
 
-fn parse_atom_line(line: &str) -> Result<Atom, IoError> {
+fn parse_atom_line(line: &str) -> Result<(Atom, &str), IoError> {
     let serial = line
         .get(6..11)
         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -342,13 +373,14 @@ fn parse_atom_line(line: &str) -> Result<Atom, IoError> {
 
     let name = line.get(12..16).map(|s| s.trim().to_string()).unwrap_or_default();
 
-    Ok(Atom {
+    let atom = Atom {
         serial,
         pos: Vec3::new(x, y, z),
         ad: AdType::parse(ad_str)?,
         charge,
         name,
-    })
+    };
+    Ok((atom, ad_str))
 }
 
 #[cfg(test)]
@@ -366,6 +398,28 @@ ATOM      3  C   LIG A   1       2.500   0.000   0.000  0.00  0.00    +0.100 C
 ENDBRANCH   2   3
 TORSDOF 1
 ";
+
+    #[test]
+    fn macrocycle_pairs_are_label_specific_and_independent_of_atom_order() {
+        // 6YJA_2BA の抜粋（serial 8, 12, 39, 40）。同じ座標で別番号の切断も混ぜる。
+        let cut = "\
+ATOM      8  C   UNL     1      -1.798  -2.855  -1.017  1.00  0.00     0.180 CG0
+ATOM     12  G   UNL     1      -0.738  -2.010  -1.743  1.00  0.00     0.000 G0
+ATOM     39  C   UNL     1      -0.738  -2.010  -1.743  1.00  0.00     0.000 CG0
+ATOM     40  G   UNL     1      -1.798  -2.855  -1.017  1.00  0.00     0.000 G0
+";
+        let second = "\
+ATOM     41  G   UNL     1      -1.798  -2.855  -1.017  1.00  0.00     0.000 G9
+ATOM     42  C   UNL     1      -1.798  -2.855  -1.017  1.00  0.00     0.000 CG9
+ATOM     43  C   UNL     1      -0.738  -2.010  -1.743  1.00  0.00     0.000 CG9
+ATOM     44  G   UNL     1      -0.738  -2.010  -1.743  1.00  0.00     0.000 G9
+";
+        let mol = parse_str(&format!("{cut}{second}")).unwrap();
+        assert_eq!(mol.glue_pairs, [(0, 3), (2, 1), (5, 4), (6, 7)]);
+        assert_eq!(mol.scored_atoms().len(), 4);
+        assert!(parse_str(&cut.replacen(" G0", " G1", 1)).is_err());
+        assert!(parse_str(&cut.replacen("-1.798", "-9.798", 1)).is_err());
+    }
 
     #[test]
     fn parses_atoms_and_torsdof() {

@@ -385,8 +385,10 @@ pub fn dihedral(p: &Vec3, a: &Vec3, b: &Vec3, q: &Vec3) -> f64 {
 pub fn all_atom_adjacency(mol: &Molecule, ref_coords: &[Vec3]) -> Vec<Vec<usize>> {
     let n = ref_coords.len();
     let mut adj = vec![Vec::new(); n];
-    for a in 0..n {
-        for b in (a + 1)..n {
+    // G は実炭素に重なる目標点。結合・混成・二面角の参照原子には数えない。
+    let real = |&i: &usize| mol.atoms[i].ad != ist_core::atom_types::AdType::Glue;
+    for a in (0..n).filter(real) {
+        for b in ((a + 1)..n).filter(real) {
             let ea = mol.atoms[a].ad.element();
             let eb = mol.atoms[b].ad.element();
             let r = distance(&ref_coords[a], &ref_coords[b]);

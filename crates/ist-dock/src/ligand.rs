@@ -56,6 +56,7 @@ impl Conformation {
 pub struct LigandModel {
     /// 全原子の参照座標（水素含む）。
     ref_coords: Vec<Vec3>,
+    pub(crate) glue: Vec<crate::macrocycle::GluePair>,
     /// フラグメントごとの回転結合 (parent側 atom idx, 自身側 atom idx)。root は None。
     bonds: Vec<Option<(usize, usize)>>,
     /// 各フラグメントの部分木に属する全原子インデックス。
@@ -186,7 +187,11 @@ impl LigandModel {
             .map(|atoms| atoms.iter().filter_map(|&ai| all_to_scored[ai]).collect())
             .collect();
 
+        let glue = mol.glue_pairs.iter()
+            .map(|&pair| crate::macrocycle::GluePair::new(pair, &subtree))
+            .collect();
         let mut m = LigandModel {
+            glue,
             ref_coords,
             bonds,
             subtree,
@@ -211,15 +216,15 @@ impl LigandModel {
         // A-4: torsion ごとに「採点対象の重原子が動くか」を**実際に回して**測る。
         // 試験角は 0.7 rad（0 や π の近傍を避ける）。軸上の原子は動かないので、
         // 部分木の構成では判定できない（末端 -OH の O は部分木にあるが軸上）。
-        let base = m.scored_positions(&Conformation::identity(m.n_torsions));
+        // CG 自身が回転軸上でも、G だけが動いて閉環に必要な自由度になりうる。
         m.moves_scored = (0..m.n_torsions)
             .map(|k| {
                 let mut c = Conformation::identity(m.n_torsions);
                 c.torsions[k] = 0.7;
-                m.scored_positions(&c)
-                    .iter()
-                    .zip(&base)
-                    .any(|(a, b)| (a - b).norm() > 1e-9)
+                let pos = m.world_coords(&c);
+                let moved = |i: usize| (pos[i] - m.ref_coords[i]).norm() > 1e-9;
+                m.scored.iter().any(|&(i, _)| moved(i))
+                    || mol.glue_pairs.iter().any(|&(_, g)| moved(g))
             })
             .collect();
         // ねじれポテンシャルの係数（A-2）。`torsion_scale` が 0 の間は評価されないが、
@@ -856,7 +861,7 @@ impl LigandModel {
             .collect()
     }
 
-    /// torsion `k` を回すと**採点対象の重原子が 1 つでも動くか**（A-4）。
+    /// torsion `k` を回すと採点対象の重原子または閉環用 G が動くか（A-4）。
     ///
     /// **部分木に採点対象の原子があるかでは判定できない。** 回転結合の自分側の原子は
     /// **回転軸の上に乗っている**ので、部分木に入っていても動かない。末端の -OH では

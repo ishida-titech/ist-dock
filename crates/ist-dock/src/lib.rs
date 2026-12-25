@@ -5,6 +5,7 @@
 
 pub mod energy;
 pub mod ligand;
+mod macrocycle;
 pub mod optimizer;
 pub mod phases;
 pub mod qvina;

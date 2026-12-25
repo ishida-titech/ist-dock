@@ -1,0 +1,38 @@
+REMARK Synthetic 12-membered ring, cut between serials 7 and 8
+ROOT
+ATOM      1  C   LIG A   1       2.520   0.000   0.405  1.00  0.00     0.000 C
+ATOM      2  C   LIG A   1       2.182   1.260  -0.405  1.00  0.00     0.000 C
+ENDROOT
+BRANCH   2   3
+ATOM      3  C   LIG A   1       1.260   2.182   0.405  1.00  0.00     0.000 C
+BRANCH   3   4
+ATOM      4  C   LIG A   1       0.000   2.520  -0.405  1.00  0.00     0.000 C
+BRANCH   4   5
+ATOM      5  C   LIG A   1      -1.260   2.182   0.405  1.00  0.00     0.000 C
+BRANCH   5   6
+ATOM      6  C   LIG A   1      -2.182   1.260  -0.405  1.00  0.00     0.000 C
+BRANCH   6   7
+ATOM      7  C   LIG A   1      -2.520   0.000   0.405  1.00  0.00     0.000 CG0
+ATOM     13  G   LIG A   1      -2.182  -1.260  -0.405  1.00  0.00     0.000 G0
+ENDBRANCH   6   7
+ENDBRANCH   5   6
+ENDBRANCH   4   5
+ENDBRANCH   3   4
+ENDBRANCH   2   3
+BRANCH   1  12
+ATOM     12  C   LIG A   1       2.182  -1.260  -0.405  1.00  0.00     0.000 C
+BRANCH  12  11
+ATOM     11  C   LIG A   1       1.260  -2.182   0.405  1.00  0.00     0.000 C
+BRANCH  11  10
+ATOM     10  C   LIG A   1      -0.000  -2.520  -0.405  1.00  0.00     0.000 C
+BRANCH  10   9
+ATOM      9  C   LIG A   1      -1.260  -2.182   0.405  1.00  0.00     0.000 C
+BRANCH   9   8
+ATOM      8  C   LIG A   1      -2.182  -1.260  -0.405  1.00  0.00     0.000 CG0
+ATOM     14  G   LIG A   1      -2.520   0.000   0.405  1.00  0.00     0.000 G0
+ENDBRANCH   9   8
+ENDBRANCH  10   9
+ENDBRANCH  11  10
+ENDBRANCH  12  11
+ENDBRANCH   1  12
+TORSDOF 10

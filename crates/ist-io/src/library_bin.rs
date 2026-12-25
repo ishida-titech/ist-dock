@@ -141,7 +141,15 @@ impl BinaryLibrary {
         if self.mmap.len() < off + len {
             return Err(IoError::Library(format!("binary library: record {i} out of range")));
         }
-        bincode::deserialize(&self.mmap[off..off + len]).map_err(|e| bin_err("deserialize cluster", e))
+        let mut cluster: Cluster = bincode::deserialize(&self.mmap[off..off + len])
+            .map_err(|e| bin_err("deserialize cluster", e))?;
+        // ISTLIB01 には CG/G の番号がない。該当分子だけ元の PDBQT から復元する。
+        for entry in std::iter::once(&mut cluster.seed).chain(&mut cluster.children) {
+            if entry.molecule.atoms.iter().any(|a| a.ad == ist_core::atom_types::AdType::Glue) {
+                entry.molecule = crate::pdbqt::parse_str(&entry.source_text)?;
+            }
+        }
+        Ok(cluster)
     }
 }
 
@@ -170,10 +178,18 @@ TORSDOF 0
 
     #[test]
     fn pack_open_roundtrip() {
+        let mut ring = mol_entry("c");
+        ring.source_text = "\
+ATOM      1  C   LIG A   1       0.000   0.000   0.000  0.00  0.00     0.000 CG0
+ATOM      2  G   LIG A   1       1.500   0.000   0.000  0.00  0.00     0.000 G0
+ATOM      3  C   LIG A   1       1.500   0.000   0.000  0.00  0.00     0.000 CG0
+ATOM      4  G   LIG A   1       0.000   0.000   0.000  0.00  0.00     0.000 G0
+".into();
+        ring.molecule = pdbqt::parse_str(&ring.source_text).unwrap();
         let lib = Library {
             clusters: vec![
                 Cluster { id: "c0".into(), pocket: None, seed: mol_entry("a"), children: vec![mol_entry("b")] },
-                Cluster { id: "c1".into(), pocket: None, seed: mol_entry("c"), children: vec![] },
+                Cluster { id: "c1".into(), pocket: None, seed: ring, children: vec![] },
             ],
         };
         let tmp = std::env::temp_dir().join(format!("ist_libbin_{}.bin", std::process::id()));
@@ -191,6 +207,7 @@ TORSDOF 0
         assert_eq!(c0.seed.molecule.atoms.len(), lib.clusters[0].seed.molecule.atoms.len());
         let c1 = bin.cluster(1).unwrap();
         assert_eq!(c1.id, "c1");
+        assert_eq!(c1.seed.molecule.glue_pairs, [(0, 3), (2, 1)]);
         assert!(c1.children.is_empty());
         let _ = std::fs::remove_file(&tmp);
     }
