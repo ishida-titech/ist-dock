@@ -19,7 +19,7 @@ cargo test                   # unit tests
 
 The binary is produced at `./target/release/ist-dock`.
 
-The default build is portable baseline `x86-64` with strict `f64` arithmetic (deterministic, bit-identical across machines). An optional AVX2 build (`-C target-cpu=x86-64-v3`) speeds up the grid path **without changing results**. See `MANUAL.md` §1.1.
+When you run Cargo from this repository, x86-64 builds default to **`x86-64-v3`** (including AVX2 and FMA). Other architectures keep their usual defaults. For older x86-64 CPUs, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build --release`. The v3 binary has no runtime fallback. See `MANUAL.md` §1.1.
 
 ---
 

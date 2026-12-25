@@ -23,31 +23,23 @@ cargo clippy --all-targets   # lint（警告ゼロを維持）
 生成物: `./target/release/ist-dock`。
 
 - Rust は stable で可（SIMD は `wide` クレートで stable のまま）。workspace `rust-version = "1.92"`。
-- 既定ビルドは baseline x86-64 codegen（AVX2 無効）・厳密 f64 で**決定論的**（同一 seed で全 CPU ビット一致）。
+- リポジトリ内で Cargo を実行すると、`.cargo/config.toml` により x86-64 向けのビルドとテストは **`x86-64-v3`**（AVX2、FMA など）を既定にする。Apple Silicon などの ARM 向けにはこの設定を適用しない。
 
-### 1.1 opt-in 高速ビルド（native-CPU、精度トレードオフあり）
+### 1.1 CPU に応じたビルド
 
-速度を優先できる場合、実行機の CPU 向けに codegen する高速ビルドを opt-in できる。
+**実行先の CPU が x86-64-v3 に対応していることを確認する。** v3 バイナリには実行時の自動切り替えがない。非対応 CPU では `Illegal instruction` で終了することがある。ビルド用マシンが非対応の場合も、依存クレートのビルドスクリプトなどで同様の問題が起こりうる。
+
+旧 CPU や複数世代の x86-64 マシンに配布する場合は、以下のように baseline を指定する。
 
 ```sh
-# 方法A: 1 回だけ native ビルド（設定ファイルを置かない）
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-
-# 方法B: 恒常化（テンプレートをコピーして有効化。戻すには .cargo/config.toml を削除）
-cp .cargo/config.toml.example .cargo/config.toml
-cargo build --release
-
-# 方法C: AVX2 のみ（portable, 推奨）。native と違い AVX2 対応 CPU 間でビット一致を保つ。
-#         .cargo/config.toml に rustflags = ["-C","target-cpu=x86-64-v3"] を書く（grid 経路が主目的ならこれで十分）。
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+RUSTFLAGS="-C target-cpu=x86-64" cargo build --release
+RUSTFLAGS="-C target-cpu=x86-64" cargo test
 ```
 
-**出力が変わるかどうかはスコアリング経路で違う**:
-- **`scoring="grid"`（既定）**: AVX2 でも**スコア/RMSD は非 AVX2 とビット完全一致**。出力を変えずに速くなる。
-- **`scoring="direct"`**: f32 の丸め差で**出力が変わりうる**。異機種間のビット一致も崩れる。
+ビルドしたマシン専用に最適化する場合は `RUSTFLAGS="-C target-cpu=native" cargo build --release` を使える。
+`RUSTFLAGS` を設定するとリポジトリの `rustflags` は置き換わる。別のフラグと v3 を併用する場合は `-C target-cpu=x86-64-v3` も明示する。
 
-v3 非対応の旧 CPU では動かないため、既定ビルドは portable baseline x86-64・厳密 f64・決定論のまま。
-有効化した `.cargo/config.toml` は gitignore 済み。
+CPU 向けの最適化を変えると、特に `scoring="direct"` の f32 演算で丸め差が生じ、結果が変わることがある。再現実験ではバージョン、乱数 seed とともにビルド設定も記録する。
 
 ---
 
