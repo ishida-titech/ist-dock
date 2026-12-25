@@ -1,6 +1,6 @@
 # MANUAL.md — IST-Dock 利用マニュアル
 
-**対象バージョン: v1.1.0**（`ist-dock --version` で確認できる）。本書は v1.1.0 の
+**対象バージョン: v1.1.1**（`ist-dock --version` で確認できる）。本書は v1.1.1 の
 コマンド引数と設定キーを記述する。**v1.0.x の設定ファイルはそのままでは読めない**
 （探索モード名と局所探索スキップの指定が変わり、`[run]` の未知キーがエラーになった）。
 v1.0.x からの移行は §3「`[run]` パラメータと既定値」の `search` / `skip_local` /
@@ -62,7 +62,7 @@ v3 非対応の旧 CPU では動かないため、既定ビルドは portable ba
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.1.0 (git <build hash>)
+# IST-Dock  v1.1.1 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -121,7 +121,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.1.0 (git <build hash>)
+# IST-Dock  v1.1.1 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (1920 atoms scored)
 Ligand   : ligand.pdbqt  (18 atoms scored)
