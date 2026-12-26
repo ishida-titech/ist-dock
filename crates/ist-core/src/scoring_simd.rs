@@ -368,7 +368,9 @@ pub fn intermolecular_value_grad_simd(
             e_acc += keep_v;
 
             // 力: force_i -= diff * (dvdr / r)。マスク外は 0。
-            let coeff = dvalue * r.recip();
+            // x86 の wide::recip は近似逆数。逆向きの力が相殺する場合に
+            // 誤差が残るため、勾配の係数は SIMD 除算で直接求める。
+            let coeff = dvalue / r;
             let keep_c = inbox.blend(near.blend(coeff, zero), zero);
             fx -= dx * keep_c;
             fy -= dy * keep_c;
