@@ -1,10 +1,14 @@
 # MANUAL.md — IST-Dock 利用マニュアル
 
-**対象バージョン: v1.1.5**（`ist-dock --version` で確認できる）。本書は v1.1.5 の
+**対象バージョン: v1.1.6**（`ist-dock --version` で確認できる）。本書は v1.1.6 の
 コマンド引数と設定キーを記述する。**v1.0.x の設定ファイルはそのままでは読めない**
 （探索モード名と局所探索スキップの指定が変わり、`[run]` の未知キーがエラーになった）。
 v1.0.x からの移行は §3「`[run]` パラメータと既定値」の `search` / `skip_local` /
 `skip_cos` を参照。
+
+v1.1.6 では、探索時の分子内エネルギーと力の計算を既定設定向けに高速化した。
+`hunt_cap = 10.0`、`intra_14_scale = 0.0`、`intra_15_scale = 1.0` のすべてを
+満たす場合に自動で適用する。いずれかを変更した場合は従来の計算を使う。
 
 v1.1.5 では TPE の全候補を従来と同じ順序で生成し、選択指標の合計が最初に −∞ となった
 候補を採用する。その後の候補の密度計算を省く。乱数の消費順と同点時の採用順は変わらない。
@@ -60,7 +64,7 @@ CPU 向けの最適化を変えると、特に `scoring="direct"` の f32 演算
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.1.5 (git <build hash>)
+# IST-Dock  v1.1.6 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -120,7 +124,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.1.5 (git <build hash>)
+# IST-Dock  v1.1.6 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (1920 atoms scored)
 Ligand   : ligand.pdbqt  (18 atoms scored)

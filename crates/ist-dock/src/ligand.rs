@@ -674,13 +674,32 @@ impl LigandModel {
         force: &mut [Vec3],
         cap: f64,
     ) -> f64 {
+        // 既定の探索条件を1回だけ判定し、内側のループでは定数として扱う。
+        if cap == 10.0 && self.intra_14_scale == 0.0 && self.intra_15_scale == 1.0 {
+            self.fast_pairs::<true>(atoms, force, cap)
+        } else {
+            self.fast_pairs::<false>(atoms, force, cap)
+        }
+    }
+
+    fn fast_pairs<const DEFAULT: bool>(
+        &self,
+        atoms: &[ScoredAtom],
+        force: &mut [Vec3],
+        cap: f64,
+    ) -> f64 {
         let t = intra_lut::table();
         let mut e = 0.0;
-        let weights = [1.0, self.intra_14_scale, self.intra_15_scale];
+        let weights = if DEFAULT {
+            [1.0, 0.0, 1.0]
+        } else {
+            [1.0, self.intra_14_scale, self.intra_15_scale]
+        };
         for (rows, w) in self.fast_rows.iter().zip(weights) {
             if w == 0.0 {
                 continue;
             }
+            let w = if DEFAULT { 1.0 } else { w };
             for row in rows {
                 let first = atoms[row.first];
                 // 全ペアで first < b なので、相手側の更新は fa と干渉しない。
@@ -692,7 +711,7 @@ impl LigandModel {
                     if v == 0.0 && dvdr2 == 0.0 {
                         continue;
                     }
-                    let (cv, scale) = curl(v, cap);
+                    let (cv, scale) = curl(v, if DEFAULT { 10.0 } else { cap });
                     e += w * cv;
                     // d(r²)/dpos = 2·diff。負の勾配を力に加算する。
                     let f = diff * (w * 2.0 * dvdr2 * scale);
@@ -1036,7 +1055,15 @@ TORSDOF 1
         // カットオフ外のペアと、先に加算済みの分子間力も含めて比較する。
         atoms[2].pos.x += 10.0;
         let table = intra_lut::table();
-        for (w14, w15, cap) in [(0.0, 1.0, 10.0), (0.25, 0.75, 1.0), (1.0, 0.0, f64::INFINITY)] {
+        // 既定の特化経路と、各条件を単独で外した汎用経路の両方を検証する。
+        for (w14, w15, cap) in [
+            (0.0, 1.0, 10.0),
+            (0.25, 1.0, 10.0),
+            (0.0, 0.75, 10.0),
+            (0.0, 1.0, 1.0),
+            (0.25, 0.75, 1.0),
+            (1.0, 0.0, f64::INFINITY),
+        ] {
             lig.set_intra_14_scale(w14);
             lig.set_intra_15_scale(w15);
             let mut expected = vec![Vec3::new(0.5, -1.25, 0.75); atoms.len()];
