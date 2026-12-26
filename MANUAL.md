@@ -1,10 +1,13 @@
 # MANUAL.md — IST-Dock 利用マニュアル
 
-**対象バージョン: v1.1.4**（`ist-dock --version` で確認できる）。本書は v1.1.4 の
+**対象バージョン: v1.1.5**（`ist-dock --version` で確認できる）。本書は v1.1.5 の
 コマンド引数と設定キーを記述する。**v1.0.x の設定ファイルはそのままでは読めない**
 （探索モード名と局所探索スキップの指定が変わり、`[run]` の未知キーがエラーになった）。
 v1.0.x からの移行は §3「`[run]` パラメータと既定値」の `search` / `skip_local` /
 `skip_cos` を参照。
+
+v1.1.5 では TPE の全候補を従来と同じ順序で生成し、選択指標の合計が最初に −∞ となった
+候補を採用する。その後の候補の密度計算を省く。乱数の消費順と同点時の採用順は変わらない。
 
 v1.1.4 では三線形補間と剛体回転の演算順が変わったため、同じ乱数シードでも
 v1.1.3 と探索経路や出力ポーズが異なる場合がある。結果を再現する際はバージョンも揃える。
@@ -57,7 +60,7 @@ CPU 向けの最適化を変えると、特に `scoring="direct"` の f32 演算
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.1.4 (git <build hash>)
+# IST-Dock  v1.1.5 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -117,7 +120,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.1.4 (git <build hash>)
+# IST-Dock  v1.1.5 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (1920 atoms scored)
 Ligand   : ligand.pdbqt  (18 atoms scored)

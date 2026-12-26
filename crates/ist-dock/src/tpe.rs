@@ -428,6 +428,7 @@ impl TpeModel {
     ///
     /// **完全経路（`greater_active==true`）**: greater が活性（観測 27 個以上）のときの本来の TPE。各次元で
     /// lower 混合から `ei_candidates` 個引き、全次元にわたる Σ log(g/l) が最小の候補スロットを採用（tie は先頭）。
+    /// 候補の合計が −∞ に達した場合は、残りの候補の密度評価を省く。
     pub fn sample<R: Rng>(
         &self,
         rng: &mut R,
@@ -447,28 +448,36 @@ impl TpeModel {
 
         let dim = self.dims.len();
         let m = p.ei_candidates.max(1);
-        // 各候補スロット s の期待改善プロキシ Σ_dim log(g/l) を累積、per-dim の param を控える。
-        let mut ei_per_slot = vec![0.0f64; m];
-        let mut params = vec![vec![0.0f64; m]; dim]; // [dim][slot]
+        // 乱数の順序と消費量は維持し、候補を先にすべて作る。
+        let mut params = vec![vec![0.0f64; m]; dim];
         for (j, d) in self.dims.iter().enumerate() {
             let (lo, hi) = (l_limit[j], g_limit[j]);
-            for (s, ei) in ei_per_slot.iter_mut().enumerate() {
-                let param = draw_lower(rng, &d.lower, lo, hi);
-                let lx = mixture_density(&d.lower, param, 1.0);
-                let gx = mixture_density_weighted(&d.greater, param);
-                // TPEvina は g/l を最小化（比小=良）。log で次元合成。
-                let ratio = if lx > 0.0 { gx / lx } else { f64::INFINITY };
-                *ei += ratio.ln();
-                params[j][s] = param;
+            for x in &mut params[j] {
+                *x = draw_lower(rng, &d.lower, lo, hi);
             }
         }
-        // Σ_dim log(g/l) が最小のスロットを選ぶ（tie は先頭）。
-        let best_slot = ei_per_slot
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(s, _)| s)
-            .unwrap_or(0);
+
+        // 1候補の全次元を集計してから比較する。同率なら先勝ちなので
+        // -∞ が選ばれた後は、後続の候補が勝つ可能性はない。
+        let mut best_slot = 0;
+        let mut best = f64::INFINITY;
+        for slot in 0..m {
+            let mut ei = 0.0;
+            for (d, row) in self.dims.iter().zip(&params) {
+                let param = row[slot];
+                let lx = mixture_density(&d.lower, param, 1.0);
+                let gx = mixture_density_weighted(&d.greater, param);
+                let ratio = if lx > 0.0 { gx / lx } else { f64::INFINITY };
+                ei += ratio.ln();
+            }
+            if slot == 0 || ei < best {
+                best_slot = slot;
+                best = ei;
+                if best == f64::NEG_INFINITY {
+                    break;
+                }
+            }
+        }
         params.iter().map(|row| row[best_slot]).collect()
     }
 }
@@ -587,6 +596,32 @@ mod tests {
                 assert!(v[j] >= l[j] - 1e-9 && v[j] <= g[j] + 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn first_negative_infinity_wins_without_changing_rng_state() {
+        let p = TpeParams { ei_candidates: 4, ..TpeParams::default() };
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut reference = rng.clone();
+        let lower = vec![(0.0, 1.0)];
+        let mut draw = || draw_lower(&mut reference, &lower, -2.0, 2.0);
+        let xs = [draw(), draw(), draw(), draw()];
+        let ys = [draw(), draw(), draw(), draw()];
+
+        // 第1候補だけ g > 0 とし、第2候補以降の log(g/l) を −∞ で同率にする。
+        let greater = vec![(xs[0], 1e-6, 1.0)];
+        assert!(mixture_density_weighted(&greater, xs[0]) > 0.0);
+        assert!(xs[1..].iter().all(|&x| mixture_density_weighted(&greater, x) == 0.0));
+        let model = TpeModel {
+            dims: vec![
+                Dim { lower: lower.clone(), greater },
+                Dim { lower, greater: vec![(0.0, 1.0, 1.0)] },
+            ],
+            greater_active: true,
+        };
+        let chosen = model.sample(&mut rng, &p, &[-2.0; 2], &[2.0; 2]);
+        assert_eq!(chosen, vec![xs[1], ys[1]]);
+        assert_eq!(rng.r#gen::<u64>(), reference.r#gen::<u64>());
     }
 
     #[test]
