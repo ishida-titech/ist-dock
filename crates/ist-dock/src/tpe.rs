@@ -228,6 +228,10 @@ pub fn vec_from_conf(
 /// モデル空間 2 ベクトル間の距離（位置=ユークリッド Å, 回転・torsion=角度差ラジアン）。共有モードの
 /// カバレッジ（未踏域）評価用。角度側は `ang_scale`（Å/rad）で Å 換算し位置と合成する。
 pub fn model_dist(a: &[f64], b: &[f64], ang_scale: f64) -> f64 {
+    model_dist_sq(a, b, ang_scale).sqrt()
+}
+
+fn model_dist_sq(a: &[f64], b: &[f64], ang_scale: f64) -> f64 {
     let mut s = 0.0;
     for j in 0..3 {
         let d = a[j] - b[j];
@@ -237,14 +241,15 @@ pub fn model_dist(a: &[f64], b: &[f64], ang_scale: f64) -> f64 {
         let d = normalize_angle(a[j] - b[j]) * ang_scale;
         s += d * d;
     }
-    s.sqrt()
+    s
 }
 
 /// 観測集合 `obs` への最小距離（＝未探索度; 大きいほど未踏）。`obs` 空なら `f64::INFINITY`。
 pub fn min_dist_to_obs(v: &[f64], obs: &[Obs], ang_scale: f64) -> f64 {
     obs.iter()
-        .map(|o| model_dist(v, &o.v, ang_scale))
+        .map(|o| model_dist_sq(v, &o.v, ang_scale))
         .fold(f64::INFINITY, f64::min)
+        .sqrt()
 }
 
 /// ウォームアップ提案: 各次元を範囲内で一様サンプル。
@@ -473,6 +478,23 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn min_distance_matches_per_observation_sqrt() {
+        use std::f64::consts::PI;
+        let v = [0.0, 2.0, -1.0, PI - 0.1];
+        let obs = [
+            Obs { v: vec![0.0, 1.0, 3.0, 0.0], score: 0.0 },
+            Obs { v: vec![0.1, 2.0, -1.0, -PI + 0.1], score: 1.0 },
+        ];
+        for n in 0..=obs.len() {
+            let expected = obs[..n]
+                .iter()
+                .map(|o| model_dist(&v, &o.v, 2.0))
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(min_dist_to_obs(&v, &obs[..n], 2.0).to_bits(), expected.to_bits());
+        }
+    }
 
     #[test]
     fn normalize_angle_wraps() {

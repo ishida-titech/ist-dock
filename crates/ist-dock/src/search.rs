@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use ist_core::geometry::{rmsd, Vec3};
+use ist_core::geometry::{rmsd_below, Vec3};
 use ist_core::scoring::ScoredAtom;
 use ist_io::config::{RankKey, Ranking, SkipLocal};
 use rand::{Rng, RngCore, SeedableRng};
@@ -652,7 +652,7 @@ fn cluster_merge(
     let mut reps: Vec<(Conformation, f64, Vec<Vec3>, usize, Vec<usize>)> = Vec::new();
     for (conf, e, run_idx) in cands {
         let pos = lig.scored_positions(&conf);
-        if let Some(r) = reps.iter_mut().find(|(_, _, rpos, _, _)| rmsd(&pos, rpos) < threshold) {
+        if let Some(r) = reps.iter_mut().find(|(_, _, rpos, _, _)| rmsd_below(&pos, rpos, threshold)) {
             // 既存モードに支配される（より高エネルギー）。帰属だけ数える。
             r.3 += 1;
             if !r.4.contains(&run_idx) {
@@ -696,7 +696,7 @@ fn select_modes(
     let mut reps: Vec<(Conformation, PoseFeatures, Vec<Vec3>, Vec<usize>)> = Vec::new();
     for (conf, f) in cands {
         let pos = lig.scored_positions(&conf);
-        if let Some(r) = reps.iter_mut().find(|(_, _, rpos, _)| rmsd(&pos, rpos) < threshold) {
+        if let Some(r) = reps.iter_mut().find(|(_, _, rpos, _)| rmsd_below(&pos, rpos, threshold)) {
             // 同じモードに畳み込む。大きさは足し、寄与 run は重複を除いて足す。
             r.1.cluster_size += f.cluster_size;
             r.3.push(f.n_runs_hit);
@@ -737,7 +737,7 @@ fn cluster_insert(
     cap: usize,
 ) {
     for rep in pool.iter_mut() {
-        if rmsd(&pos, &rep.2) < threshold {
+        if rmsd_below(&pos, &rep.2, threshold) {
             if rank < rep.1 {
                 *rep = (conf, rank, pos);
             }

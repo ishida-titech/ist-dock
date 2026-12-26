@@ -34,18 +34,22 @@ impl GridMap {
         self.data[ix + self.nx * (iy + self.ny * iz)]
     }
 
+    /// 格子点間隔単位の座標をセルの添字とセル内の位置に分解する。
+    #[inline]
+    fn cell(t: f64, n: usize) -> (usize, f64) {
+        let tc = t.clamp(0.0, (n - 1) as f64 - 1e-9);
+        // クランプ後は非負なので、整数への変換だけで floor と同じ添字になる。
+        let i = tc as usize;
+        (i.min(n - 2), tc - i as f64)
+    }
+
     /// `pos` における trilinear 補間値と、その解析的勾配 `∇value`。境界外はクランプ。
+    #[inline(always)]
     pub fn interpolate_value_grad(&self, pos: Vec3) -> (f64, Vec3) {
         let inv = 1.0 / self.spacing;
-        // セル座標（格子点間隔単位）。境界内にクランプ（最後のセルの手前まで）。
-        let clamp = |t: f64, n: usize| -> (usize, f64) {
-            let tc = t.clamp(0.0, (n - 1) as f64 - 1e-9);
-            let i = tc.floor() as usize;
-            (i.min(n - 2), tc - i as f64)
-        };
-        let (ix, fx) = clamp((pos.x - self.origin.x) * inv, self.nx);
-        let (iy, fy) = clamp((pos.y - self.origin.y) * inv, self.ny);
-        let (iz, fz) = clamp((pos.z - self.origin.z) * inv, self.nz);
+        let (ix, fx) = Self::cell((pos.x - self.origin.x) * inv, self.nx);
+        let (iy, fy) = Self::cell((pos.y - self.origin.y) * inv, self.ny);
+        let (iz, fz) = Self::cell((pos.z - self.origin.z) * inv, self.nz);
 
         // 8 隅。c[dx][dy][dz]。
         let c000 = self.at(ix, iy, iz) as f64;
@@ -94,14 +98,9 @@ impl GridMap {
     /// `pos` における trilinear 補間値のみ（勾配を計算しない直線探索用の高速版）。境界外はクランプ。
     pub fn interpolate_value(&self, pos: Vec3) -> f64 {
         let inv = 1.0 / self.spacing;
-        let clamp = |t: f64, n: usize| -> (usize, f64) {
-            let tc = t.clamp(0.0, (n - 1) as f64 - 1e-9);
-            let i = tc.floor() as usize;
-            (i.min(n - 2), tc - i as f64)
-        };
-        let (ix, fx) = clamp((pos.x - self.origin.x) * inv, self.nx);
-        let (iy, fy) = clamp((pos.y - self.origin.y) * inv, self.ny);
-        let (iz, fz) = clamp((pos.z - self.origin.z) * inv, self.nz);
+        let (ix, fx) = Self::cell((pos.x - self.origin.x) * inv, self.nx);
+        let (iy, fy) = Self::cell((pos.y - self.origin.y) * inv, self.ny);
+        let (iz, fz) = Self::cell((pos.z - self.origin.z) * inv, self.nz);
 
         let c000 = self.at(ix, iy, iz) as f64;
         let c100 = self.at(ix + 1, iy, iz) as f64;
@@ -388,6 +387,22 @@ mod tests {
             atom(-1.5, 2.0, 1.0, XsType::NitrogenD),
             atom(1.0, -2.0, 2.0, XsType::CarbonP),
         ]
+    }
+
+    #[test]
+    fn cell_matches_floor_at_grid_boundaries() {
+        for n in [2, 3, 64] {
+            for k in 0..n {
+                let x = k as f64;
+                for t in [x.next_down(), x, x.next_up(), x - 0.25, x + 0.25] {
+                    let tc = t.clamp(0.0, (n - 1) as f64 - 1e-9);
+                    let i = tc.floor() as usize;
+                    let (index, fraction) = GridMap::cell(t, n);
+                    assert_eq!(index, i);
+                    assert_eq!(fraction.to_bits(), (tc - i as f64).to_bits());
+                }
+            }
+        }
     }
 
     #[test]

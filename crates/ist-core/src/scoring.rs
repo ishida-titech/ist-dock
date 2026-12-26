@@ -16,7 +16,7 @@
 //! 検証ゲート: `vina --score_only` の "Ligand - Receptor" 値との一致（差 < 1e-2）。
 
 use crate::atom_types::XsType;
-use crate::geometry::{distance, Vec3};
+use crate::geometry::{distance_sq, sqrt_below, Vec3};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 各項の重み（Vina 1.2 "vina" スコアリング）。
@@ -879,8 +879,7 @@ pub fn intermolecular_terms(ligand: &[ScoredAtom], receptor: &[ScoredAtom]) -> T
     let mut total = Terms::default();
     for l in ligand {
         for rec in receptor {
-            let r = distance(&l.pos, &rec.pos);
-            if r < CUTOFF {
+            if let Some(r) = sqrt_below(distance_sq(&l.pos, &rec.pos), CUTOFF) {
                 let t = eval_pair(l.xs, rec.xs, r);
                 total.add(&t);
             }
@@ -1015,8 +1014,10 @@ pub fn intermolecular_value_grad(
     for (i, l) in ligand.iter().enumerate() {
         for rec in receptor {
             let diff = l.pos - rec.pos;
-            let r = diff.norm();
-            if r < CUTOFF && r > 1e-8 {
+            let Some(r) = sqrt_below(diff.norm_squared(), CUTOFF) else {
+                continue;
+            };
+            if r > 1e-8 {
                 let (v, dvdr) = pair_energy_grad(l.xs, rec.xs, r);
                 e += v;
                 // dE/dpos_i = dvdr * diff/r → force_i = -dvdr/r * diff
@@ -1030,6 +1031,32 @@ pub fn intermolecular_value_grad(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_cutoff_and_zero_distance_guard_match_scalar_reference() {
+        let atom = |x| ScoredAtom { pos: Vec3::new(x, 0.0, 0.0), xs: XsType::CarbonH };
+        let l = atom(0.0);
+        for x in [0.0, 1e-8, 1e-8_f64.next_up(), CUTOFF.next_down(), CUTOFF, CUTOFF.next_up(), 50.0] {
+            let rec = atom(x);
+            let diff = l.pos - rec.pos;
+            let r = diff.norm();
+            let mut terms = Terms::default();
+            let mut force = Vec3::zeros();
+            let mut energy = 0.0;
+            if r < CUTOFF {
+                terms.add(&eval_pair(l.xs, rec.xs, r));
+                if r > 1e-8 {
+                    let (v, dv) = pair_energy_grad(l.xs, rec.xs, r);
+                    energy += v;
+                    force -= diff * (dv / r);
+                }
+            }
+            let mut actual = [Vec3::zeros()];
+            assert_eq!(intermolecular_terms(&[l], &[rec]), terms);
+            assert_eq!(intermolecular_value_grad(&[l], &[rec], &mut actual).to_bits(), energy.to_bits());
+            assert_eq!(actual[0], force);
+        }
+    }
 
     /// 金属の配位半径を触らない限り、半径の和は全型対で **`radius()+radius()` とビット一致**。
     /// これが AutoDock Vina との同一性の根拠（既定 1.2 では挙動が一切変わらない）。

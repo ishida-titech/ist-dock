@@ -67,7 +67,7 @@
 //! 微小回転を実際に適用して測る（エンジン内部の回転の向きの規約に依存しないため）。
 //! この形なら勾配は `dV/dt = s·V'(φ)` で、原子座標への連鎖律が要らない。
 
-use ist_core::geometry::{distance, Vec3};
+use ist_core::geometry::{distance_sq, sqrt_below, Vec3};
 use ist_io::pdbqt::Molecule;
 
 /// 混成。
@@ -391,8 +391,8 @@ pub fn all_atom_adjacency(mol: &Molecule, ref_coords: &[Vec3]) -> Vec<Vec<usize>
         for b in ((a + 1)..n).filter(real) {
             let ea = mol.atoms[a].ad.element();
             let eb = mol.atoms[b].ad.element();
-            let r = distance(&ref_coords[a], &ref_coords[b]);
-            if r < (ea.covalent_radius() + eb.covalent_radius()) * 1.1 {
+            let bond_len = (ea.covalent_radius() + eb.covalent_radius()) * 1.1;
+            if sqrt_below(distance_sq(&ref_coords[a], &ref_coords[b]), bond_len).is_some() {
                 adj[a].push(b);
                 adj[b].push(a);
             }
@@ -435,7 +435,7 @@ fn hybridization(mol: &Molecule, ref_coords: &[Vec3], adj: &[Vec<usize>], i: usi
             let b = ref_coords[nb[1]];
             let c = ref_coords[nb[2]];
             let nrm = (b - a).cross(&(c - a));
-            if nrm.norm() < 1e-9 {
+            if sqrt_below(nrm.norm_squared(), 1e-9).is_some() {
                 return Hyb::Sp2;
             }
             let d = (ref_coords[i] - a).dot(&nrm.normalize()).abs();

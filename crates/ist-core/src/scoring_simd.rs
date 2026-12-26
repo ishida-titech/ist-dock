@@ -289,6 +289,12 @@ pub fn intermolecular_value_grad_simd(
             let dy = ly - ry;
             let dz = lz - rz;
             let r2 = dx * dx + dy * dy + dz * dz;
+            // 全レーンが範囲外なら、平方根とペア評価をまとめて省く。
+            let inbox = r2.cmp_lt(cutoff2);
+            let near = r2.cmp_gt(eps2);
+            if (inbox & near).none() {
+                continue;
+            }
             let r = r2.sqrt();
             // 半径の和から引く「差」。既定（表が Vina）では `adj_rec` も `adj_lig` も
             // 偽・None なので `delta` は作られず、`d = r - (rl + rr)` とビット一致する
@@ -358,8 +364,6 @@ pub fn intermolecular_value_grad_simd(
                 + w_hb * dhbv * hb_pair;
 
             // カットオフ内かつ非重複のみ採用（パディングは遠方で自動除外）。
-            let inbox = r2.cmp_lt(cutoff2);
-            let near = r2.cmp_gt(eps2);
             let keep_v = inbox.blend(near.blend(value, zero), zero);
             e_acc += keep_v;
 
@@ -420,10 +424,10 @@ impl ProbeDistances {
         let dy = f64x4::splat(dy);
         let dz = f64x4::splat(dz);
         let r2 = dx * dx + dy * dy + dz * dz;
-        Self {
-            r: r2.sqrt(),
-            mask: r2.cmp_lt(f64x4::splat(CUTOFF * CUTOFF)),
-        }
+        let mask = r2.cmp_lt(f64x4::splat(CUTOFF * CUTOFF));
+        // 行端の全点が範囲外でも、後続の格子点の添字はずらさない。
+        let r = if mask.none() { f64x4::ZERO } else { r2.sqrt() };
+        Self { r, mask }
     }
 
     #[inline]
@@ -750,6 +754,28 @@ mod tests {
                 assert!((e_simd - e0).abs() > 1e-3, "半径 {metal_r} で何も変わっていない");
             }
         }
+    }
+
+    #[test]
+    fn skipped_chunks_leave_mixed_chunk_energy_and_force_unchanged() {
+        let ligand = [atom(0.0, 0.0, 0.0, XsType::CarbonH)];
+        let outside = atom(CUTOFF, 0.0, 0.0, XsType::CarbonH);
+        let inside = atom(3.5, 0.0, 0.0, XsType::CarbonH);
+        let eval = |atoms: &[ScoredAtom]| {
+            let mut force = [Vec3::zeros()];
+            let e = intermolecular_value_grad_simd(&ligand, &ReceptorSimd::new(atoms), &mut force);
+            (e, force)
+        };
+        let mut receptor = vec![outside; LANES];
+        receptor.extend([ligand[0]; LANES]);
+        assert_eq!(eval(&receptor), (0.0, [Vec3::zeros()]));
+        receptor.extend([inside, outside]);
+        assert_eq!(eval(&receptor), eval(&[inside]));
+
+        let probe = ProbeDistances::new(f64x4::splat(CUTOFF), 0.0, 0.0);
+        let factors = [(1.0, 0.0)];
+        assert_eq!(probe.energies::<1, false>(3.8, factors)[0].to_array(), [0.0; 4]);
+        assert_eq!(probe.energies::<1, true>(3.8, factors)[0].to_array(), [0.0; 4]);
     }
 
     #[test]

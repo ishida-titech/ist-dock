@@ -7,6 +7,7 @@
 //! （Phase 3 の Δエネルギー等）向けに有限差分版 `minimize_free_fd` も用意する。
 //! `free` は最適化する **全 DOF インデックス**（並進=0..3, 回転=3..6, torsion k=6+k）の部分集合。
 
+use ist_core::geometry::sqrt_below;
 use nalgebra::{DMatrix, DVector};
 
 use crate::ligand::Conformation;
@@ -102,7 +103,7 @@ where
     let mut step_init: f64 = 1.0;
 
     for _ in 0..max_iter {
-        if grad.norm() < 1e-4 {
+        if sqrt_below(grad.norm_squared(), 1e-4).is_some() {
             break;
         }
         // 探索方向 p = -Hinv * grad。降下方向でなければ最急降下へフォールバック。

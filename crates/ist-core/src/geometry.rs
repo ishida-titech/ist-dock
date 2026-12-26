@@ -20,14 +20,36 @@ pub fn distance_sq(a: &Vec3, b: &Vec3) -> f64 {
     (a - b).norm_squared()
 }
 
+/// √sq が limit 未満ならその値を返す。明らかに範囲外なら平方根を省く。
+/// 境界では二乗の丸めがあるため、元の √sq < limit で判定する。
+#[inline]
+pub fn sqrt_below(sq: f64, limit: f64) -> Option<f64> {
+    if sq > limit * limit {
+        return None;
+    }
+    let r = sq.sqrt();
+    (r < limit).then_some(r)
+}
+
 /// 同順の点群間 RMSD（重ね合わせなし。受容体固定の再ドッキング RMSD 用）。
 pub fn rmsd(a: &[Vec3], b: &[Vec3]) -> f64 {
+    mean_squared_deviation(a, b).sqrt()
+}
+
+/// クラスタ判定用。RMSD の集計順と閾値の扱いは `rmsd(a, b) < limit` と同じ。
+#[inline]
+pub fn rmsd_below(a: &[Vec3], b: &[Vec3], limit: f64) -> bool {
+    sqrt_below(mean_squared_deviation(a, b), limit).is_some()
+}
+
+#[inline]
+fn mean_squared_deviation(a: &[Vec3], b: &[Vec3]) -> f64 {
     assert_eq!(a.len(), b.len(), "rmsd: length mismatch");
     if a.is_empty() {
         return 0.0;
     }
     let sum: f64 = a.iter().zip(b).map(|(p, q)| (p - q).norm_squared()).sum();
-    (sum / a.len() as f64).sqrt()
+    sum / a.len() as f64
 }
 
 /// 点群の重心。
@@ -83,6 +105,31 @@ mod tests {
         let b = Vec3::new(3.0, 4.0, 0.0);
         assert!((distance(&a, &b) - 5.0).abs() < 1e-12);
         assert!((distance_sq(&a, &b) - 25.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sqrt_cutoff_preserves_rounded_boundary() {
+        for limit in [0.0_f64, 1e-200, 1e-9, 1e-4, 0.102, 1.54, 2.0, 8.0, f64::INFINITY] {
+            let sq = limit * limit;
+            for x in [0.0, sq.next_down(), sq, sq.next_up(), f64::INFINITY, f64::NAN] {
+                let r = x.sqrt();
+                assert_eq!(sqrt_below(x, limit), (r < limit).then_some(r));
+                if limit.is_finite() {
+                    assert_eq!(sqrt_below(x, limit.next_up()).is_some(), r <= limit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rmsd_cutoff_matches_reported_rmsd() {
+        let a = [Vec3::zeros(), Vec3::new(0.1, 1.2, 2.3)];
+        let b = [Vec3::zeros(); 2];
+        let r = rmsd(&a, &b);
+        for limit in [-1.0, 0.0, r.next_down(), r, r.next_up(), f64::NAN] {
+            assert_eq!(rmsd_below(&a, &b, limit), r < limit);
+            assert_eq!(rmsd_below(&[], &[], limit), 0.0 < limit);
+        }
     }
 
     #[test]

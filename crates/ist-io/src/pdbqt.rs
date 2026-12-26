@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use ist_core::atom_types::{assign_xs_type, glue_carbon_id, AdType, Element};
-use ist_core::geometry::{distance, Vec3};
+use ist_core::geometry::{distance_sq, sqrt_below, Vec3};
 use ist_core::scoring::ScoredAtom;
 use serde::{Deserialize, Serialize};
 
@@ -97,8 +97,8 @@ impl Molecule {
             let ei = self.atoms[i].ad.element();
             for &j in &heavy[k + 1..] {
                 let ej = self.atoms[j].ad.element();
-                let d = distance(&self.atoms[i].pos, &self.atoms[j].pos);
-                if d < (ei.covalent_radius() + ej.covalent_radius()) * BOND_TOLERANCE {
+                let bond_len = (ei.covalent_radius() + ej.covalent_radius()) * BOND_TOLERANCE;
+                if sqrt_below(distance_sq(&self.atoms[i].pos, &self.atoms[j].pos), bond_len).is_some() {
                     heavy_degree[i] += 1;
                     heavy_degree[j] += 1;
                 }
@@ -181,9 +181,8 @@ impl Molecule {
                             }
                             let aj = &self.atoms[j];
                             let ej = aj.ad.element();
-                            let r = distance(&ai.pos, &aj.pos);
                             let bond_len = (ei.covalent_radius() + ej.covalent_radius()) * BOND_TOLERANCE;
-                            if r >= bond_len {
+                            if sqrt_below(distance_sq(&ai.pos, &aj.pos), bond_len).is_none() {
                                 continue;
                             }
                             // 原子 i のフラグは 1 種類のみ（C→hetero, N/O→polar_h）。立てば走査終了。
@@ -285,7 +284,9 @@ pub fn parse_str(text: &str) -> Result<Molecule, IoError> {
         };
         // 出力を再読込できるよう PDBQT の丸め誤差（各座標 ±0.0005 Å）を見込む。
         let matches = |i: usize, j: usize| {
-            distance(&mol.atoms[i].pos, &mol.atoms[j].pos) <= GLUE_TOLERANCE + 0.002
+            // 閉区間なので、上限の次の表現可能値を未満判定に使う。
+            let limit = GLUE_TOLERANCE + 0.002;
+            sqrt_below(distance_sq(&mol.atoms[i].pos, &mol.atoms[j].pos), limit.next_up()).is_some()
         };
         let pairs = match (matches(a, g) && matches(b, h), matches(a, h) && matches(b, g)) {
             (true, false) => [(a, g), (b, h)],

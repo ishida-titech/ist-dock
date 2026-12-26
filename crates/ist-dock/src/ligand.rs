@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use ist_core::atom_types::XsType;
-use ist_core::geometry::{distance, Vec3};
+use ist_core::geometry::{distance_sq, sqrt_below, Vec3};
 use ist_core::intra_lut;
 use ist_core::scoring::{curl, eval_pair, pair_energy_grad, ScoredAtom, CUTOFF};
 use ist_io::pdbqt::Molecule;
@@ -51,6 +51,13 @@ impl Conformation {
     }
 }
 
+/// 探索用の分子内ペア。先頭原子の力をまとめて更新できるよう、相手を元の順で並べる。
+#[derive(Debug, Clone)]
+struct IntraRow {
+    first: usize,
+    partners: Vec<usize>,
+}
+
 /// リガンドの実行時モデル（参照座標・木構造・スコア対象重原子）。
 #[derive(Debug, Clone)]
 pub struct LigandModel {
@@ -68,6 +75,8 @@ pub struct LigandModel {
     /// 分子内エネルギーを評価する重原子ペア（scored インデックス空間）。
     /// 異なるフラグメント間（torsion で距離が変わる）かつ**結合グラフ距離 ≥5**（1-6 以上）。
     intra_pairs: Vec<(usize, usize)>,
+    /// 探索用のペアを 1-6 以上、1-4、1-5 の順に保持。係数は評価時に適用する。
+    fast_rows: [Vec<IntraRow>; 3],
     /// 1-5 ペア（結合グラフ距離がちょうど 4・異フラグメント）。AutoDock Vina は**数える**ので
     /// `intra_15_scale` の既定は 1.0 ＝ Vina と同じ。
     ///
@@ -190,7 +199,18 @@ impl LigandModel {
         let glue = mol.glue_pairs.iter()
             .map(|&pair| crate::macrocycle::GluePair::new(pair, &subtree))
             .collect();
+        // build_intra_pairs は a < b の組を a, b の順で生成する。加算順は維持する。
+        let fast_rows = [&intra_pairs, &intra_pairs_14, &intra_pairs_15].map(|pairs| {
+            pairs
+                .chunk_by(|x, y| x.0 == y.0)
+                .map(|row| IntraRow {
+                    first: row[0].0,
+                    partners: row.iter().map(|&(_, b)| b).collect(),
+                })
+                .collect()
+        });
         let mut m = LigandModel {
+            fast_rows,
             glue,
             ref_coords,
             bonds,
@@ -222,7 +242,11 @@ impl LigandModel {
                 let mut c = Conformation::identity(m.n_torsions);
                 c.torsions[k] = 0.7;
                 let pos = m.world_coords(&c);
-                let moved = |i: usize| (pos[i] - m.ref_coords[i]).norm() > 1e-9;
+                let moved = |i: usize| {
+                    let sq = distance_sq(&pos[i], &m.ref_coords[i]);
+                    // 閾値に丸まる距離を除くため、早期判定に限り 1 ULP 広げる。
+                    sq > 1e-9_f64.next_up().powi(2) || sq.sqrt() > 1e-9
+                };
                 m.scored.iter().any(|&(i, _)| moved(i))
                     || mol.glue_pairs.iter().any(|&(_, g)| moved(g))
             })
@@ -389,8 +413,8 @@ impl LigandModel {
                 let (ia, ib) = (orig[a], orig[b]);
                 let ea = mol.atoms[ia].ad.element();
                 let eb = mol.atoms[ib].ad.element();
-                let r = distance(&ref_coords[ia], &ref_coords[ib]);
-                if r < (ea.covalent_radius() + eb.covalent_radius()) * 1.1 {
+                let bond_len = (ea.covalent_radius() + eb.covalent_radius()) * 1.1;
+                if sqrt_below(distance_sq(&ref_coords[ia], &ref_coords[ib]), bond_len).is_some() {
                     adj[a].push(b);
                     adj[b].push(a);
                 }
@@ -498,8 +522,7 @@ impl LigandModel {
     pub fn intramolecular(&self, atoms: &[ScoredAtom], cap: f64) -> f64 {
         let mut e = 0.0;
         for &(a, b) in &self.intra_pairs {
-            let r = distance(&atoms[a].pos, &atoms[b].pos);
-            if r < CUTOFF {
+            if let Some(r) = sqrt_below(distance_sq(&atoms[a].pos, &atoms[b].pos), CUTOFF) {
                 let pe = eval_pair(atoms[a].xs, atoms[b].xs, r).weighted_sum();
                 e += curl(pe, cap).0;
             }
@@ -507,8 +530,7 @@ impl LigandModel {
         // 1-5 ペア（既定 1.0 ＝ Vina と同じ。段 105 の見かけの反発を外すときは 0.0）。
         if self.intra_15_scale != 0.0 {
             for &(a, b) in &self.intra_pairs_15 {
-                let r = distance(&atoms[a].pos, &atoms[b].pos);
-                if r < CUTOFF {
+                if let Some(r) = sqrt_below(distance_sq(&atoms[a].pos, &atoms[b].pos), CUTOFF) {
                     let pe = eval_pair(atoms[a].xs, atoms[b].xs, r).weighted_sum();
                     e += self.intra_15_scale * curl(pe, cap).0;
                 }
@@ -518,8 +540,7 @@ impl LigandModel {
         // 係数 1.0 のとき 1-5 以上と同じ扱いになる。
         if self.intra_14_scale != 0.0 {
             for &(a, b) in &self.intra_pairs_14 {
-                let r = distance(&atoms[a].pos, &atoms[b].pos);
-                if r < CUTOFF {
+                if let Some(r) = sqrt_below(distance_sq(&atoms[a].pos, &atoms[b].pos), CUTOFF) {
                     let pe = eval_pair(atoms[a].xs, atoms[b].xs, r).weighted_sum();
                     e += self.intra_14_scale * curl(pe, cap).0;
                 }
@@ -529,8 +550,7 @@ impl LigandModel {
         // （反発は本来いくらでも大きくなる量で、上限を掛けると立体障害が消える）。
         if self.intra_14_repulsion_scale != 0.0 {
             for &(a, b) in &self.intra_pairs_14 {
-                let r = distance(&atoms[a].pos, &atoms[b].pos);
-                if r < CUTOFF {
+                if let Some(r) = sqrt_below(distance_sq(&atoms[a].pos, &atoms[b].pos), CUTOFF) {
                     e += self.intra_14_repulsion_scale
                         * ist_core::scoring::pair_repulsion(atoms[a].xs, atoms[b].xs, r);
                 }
@@ -551,8 +571,10 @@ impl LigandModel {
         let mut e = 0.0;
         for &(a, b) in &self.intra_pairs_14 {
             let diff = atoms[a].pos - atoms[b].pos;
-            let r = diff.norm();
-            if r >= CUTOFF || r <= 1e-8 {
+            let Some(r) = sqrt_below(diff.norm_squared(), CUTOFF) else {
+                continue;
+            };
+            if r <= 1e-8 {
                 continue;
             }
             let (v, dvdr) = ist_core::scoring::pair_repulsion_grad(atoms[a].xs, atoms[b].xs, r);
@@ -586,8 +608,10 @@ impl LigandModel {
             }
             for &(a, b) in pairs {
                 let diff = atoms[a].pos - atoms[b].pos;
-                let r = diff.norm();
-                if r < CUTOFF && r > 1e-8 {
+                let Some(r) = sqrt_below(diff.norm_squared(), CUTOFF) else {
+                    continue;
+                };
+                if r > 1e-8 {
                     let (v, dvdr) = pair_energy_grad(atoms[a].xs, atoms[b].xs, r);
                     let (cv, scale) = curl(v, cap);
                     e += w * cv;
@@ -652,31 +676,30 @@ impl LigandModel {
     ) -> f64 {
         let t = intra_lut::table();
         let mut e = 0.0;
-        for (k, pairs) in [&self.intra_pairs, &self.intra_pairs_14, &self.intra_pairs_15]
-            .into_iter()
-            .enumerate()
-        {
-            let w = match k {
-                0 => 1.0,
-                1 => self.intra_14_scale,
-                _ => self.intra_15_scale,
-            };
+        let weights = [1.0, self.intra_14_scale, self.intra_15_scale];
+        for (rows, w) in self.fast_rows.iter().zip(weights) {
             if w == 0.0 {
                 continue;
             }
-            for &(a, b) in pairs {
-                let diff = atoms[a].pos - atoms[b].pos;
-                let r2 = diff.norm_squared();
-                let (v, dvdr2) = t.value_grad_r2(atoms[a].xs, atoms[b].xs, r2);
-                if v == 0.0 && dvdr2 == 0.0 {
-                    continue; // カットオフ外
+            for row in rows {
+                let first = atoms[row.first];
+                // 全ペアで first < b なので、相手側の更新は fa と干渉しない。
+                let mut fa = force[row.first];
+                for &b in &row.partners {
+                    let diff = first.pos - atoms[b].pos;
+                    let r2 = diff.norm_squared();
+                    let (v, dvdr2) = t.value_grad_r2(first.xs, atoms[b].xs, r2);
+                    if v == 0.0 && dvdr2 == 0.0 {
+                        continue;
+                    }
+                    let (cv, scale) = curl(v, cap);
+                    e += w * cv;
+                    // d(r²)/dpos = 2·diff。負の勾配を力に加算する。
+                    let f = diff * (w * 2.0 * dvdr2 * scale);
+                    fa -= f;
+                    force[b] += f;
                 }
-                let (cv, scale) = curl(v, cap);
-                e += w * cv;
-                // dE/dpos_a = dvdr2·d(r²)/dpos_a = dvdr2·2·diff。force=-dE/dpos。curl スケール込み。
-                let f = diff * (w * 2.0 * dvdr2 * scale);
-                force[a] -= f;
-                force[b] += f;
+                force[row.first] = fa;
             }
         }
         e += self.add_intra_14_repulsion(atoms, force);
@@ -917,7 +940,7 @@ impl LigandModel {
             }
             let (a0, a1) = self.bonds[f].expect("non-root fragment must have a bond");
             let axis = pos[a1] - pos[a0];
-            if axis.norm() < 1e-9 {
+            if sqrt_below(axis.norm_squared(), 1e-9).is_some() {
                 continue;
             }
             let q = UnitQuaternion::from_axis_angle(&Unit::new_normalize(axis), angle);
@@ -1002,6 +1025,43 @@ ATOM      4  O   LIG A   1       3.000   1.200   0.000  0.00  0.00    -0.300 OA
 ENDBRANCH   2   3
 TORSDOF 1
 ";
+
+    #[test]
+    fn grouped_intra_matches_pairwise_energy_and_force() {
+        let mol = pdbqt::parse_str(include_str!("../tests/data/ring.pdbqt")).unwrap();
+        let mut lig = LigandModel::new(&mol);
+        let mut atoms = lig.scored_atoms(&Conformation::identity(lig.n_torsions()));
+        // カットオフ外のペアと、先に加算済みの分子間力も含めて比較する。
+        atoms[2].pos.x += 10.0;
+        let table = intra_lut::table();
+        for (w14, w15, cap) in [(0.0, 1.0, 10.0), (0.25, 0.75, 1.0), (1.0, 0.0, f64::INFINITY)] {
+            lig.set_intra_14_scale(w14);
+            lig.set_intra_15_scale(w15);
+            let mut expected = vec![Vec3::new(0.5, -1.25, 0.75); atoms.len()];
+            let mut actual = expected.clone();
+            let mut energy = 0.0;
+            for (pairs, w) in [
+                (lig.intra_pairs(), 1.0),
+                (lig.intra_pairs_14(), w14),
+                (lig.intra_pairs_15(), w15),
+            ] {
+                for &(a, b) in pairs {
+                    let diff = atoms[a].pos - atoms[b].pos;
+                    let (v, dv) = table.value_grad_r2(atoms[a].xs, atoms[b].xs, diff.norm_squared());
+                    let (cv, scale) = curl(v, cap);
+                    energy += w * cv;
+                    let f = diff * (w * 2.0 * dv * scale);
+                    expected[a] -= f;
+                    expected[b] += f;
+                }
+            }
+            let result = lig.intramolecular_fast_value_grad(&atoms, &mut actual, cap);
+            assert_eq!(result.to_bits(), energy.to_bits());
+            for (got, want) in actual.iter().zip(&expected) {
+                assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits));
+            }
+        }
+    }
 
     #[test]
     fn identity_reproduces_reference() {
