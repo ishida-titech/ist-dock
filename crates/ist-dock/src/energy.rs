@@ -189,6 +189,14 @@ impl Scorer {
     fn add_box_penalty_force(&self, ligand: &[ScoredAtom], force: &mut [Vec3]) -> f64 {
         let mut pen = 0.0;
         for (i, a) in ligand.iter().enumerate() {
+            // 境界を含め箱内なら罰則はゼロ。既存の力の読み書きも省く。
+            let delta = a.pos - self.center;
+            if (delta.x.abs() <= self.half.x)
+                & (delta.y.abs() <= self.half.y)
+                & (delta.z.abs() <= self.half.z)
+            {
+                continue;
+            }
             let over = |p: f64, c: f64, h: f64| -> f64 {
                 let d = (p - c).abs() - h;
                 if d > 0.0 { d } else { 0.0 }
@@ -209,5 +217,31 @@ impl Scorer {
             force[i] += Vec3::new(fx, fy, fz);
         }
         pen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_penalty_preserves_interior_forces_and_adds_only_outside() {
+        let center = Vec3::new(1.0, -2.0, 3.0);
+        let scorer = Scorer::new(&[], center, Vec3::new(2.0, 4.0, 6.0));
+        let atom = |offset: Vec3| ScoredAtom { pos: center + offset, xs: XsType::CarbonH };
+        let atoms = [
+            atom(Vec3::zeros()),
+            atom(Vec3::new(-1.0, 2.0, -3.0)),
+            atom(Vec3::new(1.5, -3.0, 3.0)),
+            atom(Vec3::new(0.0, 0.0, 3.5)),
+        ];
+        let initial = Vec3::new(0.5, -0.25, 1.0);
+        let mut force = [initial; 4];
+        let penalty = scorer.add_box_penalty_force(&atoms, &mut force);
+        assert_eq!(penalty, scorer.box_penalty(&atoms));
+        assert_eq!(force[0], initial);
+        assert_eq!(force[1], initial);
+        assert_eq!(force[2], initial + BOX_PENALTY * Vec3::new(-1.0, 2.0, 0.0));
+        assert_eq!(force[3], initial + BOX_PENALTY * Vec3::new(0.0, 0.0, -1.0));
     }
 }
