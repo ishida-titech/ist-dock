@@ -61,65 +61,28 @@ impl GridMap {
         let c011 = self.at(ix, iy + 1, iz + 1) as f64;
         let c111 = self.at(ix + 1, iy + 1, iz + 1) as f64;
 
-        let (gx, gy, gz) = (1.0 - fx, 1.0 - fy, 1.0 - fz);
-        // 値: 多重線形補間。
-        let value = c000 * gx * gy * gz
-            + c100 * fx * gy * gz
-            + c010 * gx * fy * gz
-            + c110 * fx * fy * gz
-            + c001 * gx * gy * fz
-            + c101 * fx * gy * fz
-            + c011 * gx * fy * fz
-            + c111 * fx * fy * fz;
-
-        // 勾配: 補間式を各軸で微分（dt/dpos = 1/spacing）。
-        let dvx = (-(c000) * gy * gz + c100 * gy * gz - c010 * fy * gz + c110 * fy * gz
-            - c001 * gy * fz
-            + c101 * gy * fz
-            - c011 * fy * fz
-            + c111 * fy * fz)
-            * inv;
-        let dvy = (-(c000) * gx * gz - c100 * fx * gz + c010 * gx * gz + c110 * fx * gz
-            - c001 * gx * fz
-            - c101 * fx * fz
-            + c011 * gx * fz
-            + c111 * fx * fz)
-            * inv;
-        let dvz = (-(c000) * gx * gy - c100 * fx * gy - c010 * gx * fy - c110 * fx * fy
-            + c001 * gx * gy
-            + c101 * fx * gy
-            + c011 * gx * fy
-            + c111 * fx * fy)
-            * inv;
-
+        // x → y → z の順に補間。各段の中間値を y, z 方向の微分にも使う。
+        let lerp = |x: f64, y: f64, t: f64| x + (y - x) * t;
+        let x00 = lerp(c000, c100, fx);
+        let x10 = lerp(c010, c110, fx);
+        let x01 = lerp(c001, c101, fx);
+        let x11 = lerp(c011, c111, fx);
+        let y0 = lerp(x00, x10, fy);
+        let y1 = lerp(x01, x11, fy);
+        let value = lerp(y0, y1, fz);
+        // x 方向は頂点差を y, z 方向に補間し、各微分を実座標の単位に戻す。
+        let dx0 = lerp(c100 - c000, c110 - c010, fy);
+        let dx1 = lerp(c101 - c001, c111 - c011, fy);
+        let dvx = lerp(dx0, dx1, fz) * inv;
+        let dvy = lerp(x10 - x00, x11 - x01, fz) * inv;
+        let dvz = (y1 - y0) * inv;
         (value, Vec3::new(dvx, dvy, dvz))
     }
 
     /// `pos` における trilinear 補間値のみ（勾配を計算しない直線探索用の高速版）。境界外はクランプ。
     pub fn interpolate_value(&self, pos: Vec3) -> f64 {
-        let inv = 1.0 / self.spacing;
-        let (ix, fx) = Self::cell((pos.x - self.origin.x) * inv, self.nx);
-        let (iy, fy) = Self::cell((pos.y - self.origin.y) * inv, self.ny);
-        let (iz, fz) = Self::cell((pos.z - self.origin.z) * inv, self.nz);
-
-        let c000 = self.at(ix, iy, iz) as f64;
-        let c100 = self.at(ix + 1, iy, iz) as f64;
-        let c010 = self.at(ix, iy + 1, iz) as f64;
-        let c110 = self.at(ix + 1, iy + 1, iz) as f64;
-        let c001 = self.at(ix, iy, iz + 1) as f64;
-        let c101 = self.at(ix + 1, iy, iz + 1) as f64;
-        let c011 = self.at(ix, iy + 1, iz + 1) as f64;
-        let c111 = self.at(ix + 1, iy + 1, iz + 1) as f64;
-
-        let (gx, gy, gz) = (1.0 - fx, 1.0 - fy, 1.0 - fz);
-        c000 * gx * gy * gz
-            + c100 * fx * gy * gz
-            + c010 * gx * fy * gz
-            + c110 * fx * fy * gz
-            + c001 * gx * gy * fz
-            + c101 * fx * gy * fz
-            + c011 * gx * fy * fz
-            + c111 * fx * fy * fz
+        // 補間式を共通化し、インライン展開で未使用の勾配計算を除去する。
+        self.interpolate_value_grad(pos).0
     }
 }
 
@@ -518,6 +481,36 @@ mod tests {
                 (e_grid - e_direct).abs() < 0.3,
                 "grid {e_grid} vs direct {e_direct} at ({x},{y},{z})"
             );
+        }
+    }
+
+    #[test]
+    fn trilinear_value_and_gradient_match_corner_weights() {
+        let map = GridMap {
+            origin: Vec3::new(-1.0, 2.0, 0.5),
+            spacing: 0.375,
+            nx: 2,
+            ny: 2,
+            nz: 2,
+            data: vec![-1.5, 0.75, -2.25, 0.5, 1.25, -0.5, 3.0, -4.0],
+        };
+        // 各頂点の重みとその微分を直接足し、段階的な補間の値・勾配を検証する。
+        for frac in [Vec3::zeros(), Vec3::new(0.2, 0.7, 0.4), Vec3::new(0.98, 0.0, 0.51)] {
+            let pos = map.origin + frac * map.spacing;
+            let mut expected = 0.0;
+            let mut grad = Vec3::zeros();
+            for (i, &c) in map.data.iter().enumerate() {
+                let weight = |bit, t| if i & bit == 0 { (1.0 - t, -1.0) } else { (t, 1.0) };
+                let (x, dx) = weight(1, frac.x);
+                let (y, dy) = weight(2, frac.y);
+                let (z, dz) = weight(4, frac.z);
+                expected += f64::from(c) * x * y * z;
+                grad += Vec3::new(dx * y * z, x * dy * z, x * y * dz) * f64::from(c);
+            }
+            let (value, g) = map.interpolate_value_grad(pos);
+            assert_eq!(value, map.interpolate_value(pos));
+            assert!((value - expected).abs() < 1e-12);
+            assert!((g - grad / map.spacing).norm() < 1e-12);
         }
     }
 

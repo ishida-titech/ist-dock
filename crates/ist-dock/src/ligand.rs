@@ -755,17 +755,18 @@ impl LigandModel {
         }
 
         // 剛体変換（root 重心を中心に回転 → 並進）。
+        let rot = conf.orientation.to_rotation_matrix();
         for p in pos.iter_mut() {
-            *p = self.root_pivot + conf.orientation * (*p - self.root_pivot) + conf.position;
+            *p = self.root_pivot + rot * (*p - self.root_pivot) + conf.position;
         }
         // ref 系の軸・ピボットを world 系へ。
         world_axis.clear();
-        world_axis.extend(ref_axis.iter().map(|a| conf.orientation * a));
+        world_axis.extend(ref_axis.iter().map(|a| rot * a));
         world_pivot.clear();
         world_pivot.extend(
             ref_pivot
                 .iter()
-                .map(|p| self.root_pivot + conf.orientation * (p - self.root_pivot) + conf.position),
+                .map(|p| self.root_pivot + rot * (p - self.root_pivot) + conf.position),
         );
     }
 
@@ -951,8 +952,9 @@ impl LigandModel {
         }
 
         // 剛体変換（root 重心を中心に回転 → 並進）。
+        let rot = conf.orientation.to_rotation_matrix();
         for p in pos.iter_mut() {
-            *p = self.root_pivot + conf.orientation * (*p - self.root_pivot) + conf.position;
+            *p = self.root_pivot + rot * (*p - self.root_pivot) + conf.position;
         }
     }
 
@@ -1213,6 +1215,27 @@ TORSDOF 1
         let (b, _, _) = lig.world_coords_frames(&conf);
         for (x, y) in a.iter().zip(&b) {
             assert!((x - y).norm() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn rigid_rotation_matches_quaternion_for_atoms_axes_and_pivots() {
+        let lig = LigandModel::new(&pdbqt::parse_str(LIG).unwrap());
+        let mut conf = Conformation::identity(lig.n_torsions());
+        conf.torsions[0] = 0.5;
+        let (p, axis, pivot) = lig.world_coords_frames(&conf);
+        conf.position = Vec3::new(0.7, -0.3, 0.4);
+        conf.orientation = UnitQuaternion::from_scaled_axis(Vec3::new(-0.6, 1.1, 0.9));
+        let transform = |v: Vec3| {
+            lig.root_pivot + conf.orientation * (v - lig.root_pivot) + conf.position
+        };
+        let (rotated, axes, pivots) = lig.world_coords_frames(&conf);
+        for (actual, original) in rotated.iter().zip(p) {
+            assert!((actual - transform(original)).norm() < 1e-12);
+        }
+        for f in 1..lig.bonds.len() {
+            assert!((axes[f] - conf.orientation * axis[f]).norm() < 1e-12);
+            assert!((pivots[f] - transform(pivot[f])).norm() < 1e-12);
         }
     }
 

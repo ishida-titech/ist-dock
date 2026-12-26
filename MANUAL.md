@@ -1,10 +1,13 @@
 # MANUAL.md — IST-Dock 利用マニュアル
 
-**対象バージョン: v1.1.3**（`ist-dock --version` で確認できる）。本書は v1.1.3 の
+**対象バージョン: v1.1.4**（`ist-dock --version` で確認できる）。本書は v1.1.4 の
 コマンド引数と設定キーを記述する。**v1.0.x の設定ファイルはそのままでは読めない**
 （探索モード名と局所探索スキップの指定が変わり、`[run]` の未知キーがエラーになった）。
 v1.0.x からの移行は §3「`[run]` パラメータと既定値」の `search` / `skip_local` /
 `skip_cos` を参照。
+
+v1.1.4 では三線形補間と剛体回転の演算順が変わったため、同じ乱数シードでも
+v1.1.3 と探索経路や出力ポーズが異なる場合がある。結果を再現する際はバージョンも揃える。
 
 IST-Dock は、機械学習を使わず幾何・物理化学計算で行う高速・決定論的な分子ドッキング/スクリーニング
 エンジン（Rust 実装）。AutoDock Vina 互換のスコア関数を用いる。本書はビルド方法と、`ist-dock` バイナリ
@@ -54,7 +57,7 @@ CPU 向けの最適化を変えると、特に `scoring="direct"` の f32 演算
 入力ポーズ（ligand.pdbqt の座標）をそのまま Vina 互換スコアで採点。探索しない。出力例:
 
 ```
-# IST-Dock  v1.1.3 (git <build hash>)
+# IST-Dock  v1.1.4 (git <build hash>)
 # score: Vina-compatible scoring of a fixed pose (no search)
 Receptor : receptor.pdbqt  (7895 atoms scored)
 Ligand   : pose1.pdbqt  (11 atoms scored)
@@ -114,7 +117,7 @@ Estimated Free Energy of Binding        : -6.78169 kcal/mol
 出力は「ヘッダ → 入力分子 → 探索パラメータ → （空行）→ 結果 → （空行）→ 出力ファイル」の順:
 
 ```
-# IST-Dock  v1.1.3 (git <build hash>)
+# IST-Dock  v1.1.4 (git <build hash>)
 # dock: single-ligand docking (Vina-compatible, RMSD clustering)
 Receptor : receptor.pdbqt  (1920 atoms scored)
 Ligand   : ligand.pdbqt  (18 atoms scored)
