@@ -31,8 +31,6 @@ struct EvalScratch {
     world_pivot: Vec<Vec3>,
     atoms: Vec<ScoredAtom>,
     force: Vec<Vec3>,
-    /// 直近に評価した conformation の scored 原子 world 座標（RMSD クラスタリングの再計算回避用）。
-    scored_pos: Vec<Vec3>,
     /// 候補保持用。既定は分子間項（箱の罰則込み）＋閉環拘束。
     /// rank_by_objective なら MC 受理・BFGS と同じ全目的関数。
     search_key: f64,
@@ -68,9 +66,6 @@ fn eval_value_grad(
         c, &mut s.pos, &mut s.ref_axis, &mut s.ref_pivot, &mut s.world_axis, &mut s.world_pivot,
     );
     lig.scored_atoms_into(&s.pos, &mut s.atoms);
-    // scored 原子 world 座標を控える（cluster_insert の RMSD 用。world_coords 再計算を避ける）。
-    s.scored_pos.clear();
-    s.scored_pos.extend(s.atoms.iter().map(|a| a.pos));
     s.force.clear();
     s.force.resize(s.atoms.len(), Vec3::zeros());
     let mut e = if exact {
@@ -786,7 +781,7 @@ fn single_run(
         MutationStyle::Drift
     };
     // この run 専用の評価バッファ（スレッドローカル）。融合直線探索では採択試行が最後の value_grad 呼び出し
-    // となるため、`minimize_free` 返却後に `scratch_g.scored_pos` が **返却 conf の scored 座標**を保持する。
+    // となるため、`minimize_free` 返却後に `scratch_g.atoms` が **返却 conf の scored 座標**を保持する。
     // cluster_insert はこの座標を再利用でき world_coords 再計算を避けられる。
     let scratch_g = RefCell::new(EvalScratch::default());
     // 探索は hunt_cap で激突エネルギーを上限化（params.hunt_cap、無効化は INFINITY）。
@@ -816,7 +811,7 @@ fn single_run(
     let mut pool: Vec<(Conformation, f64, Vec<Vec3>)> = Vec::new();
     let (cur_pos, cur_inter) = {
         let g = scratch_g.borrow();
-        (g.scored_pos.clone(), g.search_key)
+        (g.atoms.iter().map(|a| a.pos).collect::<Vec<_>>(), g.search_key)
     };
     cluster_insert(&mut pool, cur.conf.clone(), cur_inter, cur_pos, params.min_rmsd, pool_cap);
 
@@ -891,7 +886,7 @@ fn single_run(
         let res = minimize_free(trial, &value_grad, step_iters, free_dofs);
         let (res_pos, res_inter) = {
             let g = scratch_g.borrow();
-            (g.scored_pos.clone(), g.search_key)
+            (g.atoms.iter().map(|a| a.pos).collect::<Vec<_>>(), g.search_key)
         };
         cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
         if patience > 0 {
@@ -1025,7 +1020,7 @@ fn single_run_tpe(
         // pool 保持は inter キー、TPE 観測（下）は objective（探索地形の学習元）＝分離。
         let (res_pos, res_inter) = {
             let g = scratch_g.borrow();
-            (g.scored_pos.clone(), g.search_key)
+            (g.atoms.iter().map(|a| a.pos).collect::<Vec<_>>(), g.search_key)
         };
         cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
         if trace {
@@ -1325,7 +1320,7 @@ fn single_search_tpe_shared(
         }
         let (res_pos, res_inter) = {
             let g = scratch_g.borrow();
-            (g.scored_pos.clone(), g.search_key)
+            (g.atoms.iter().map(|a| a.pos).collect::<Vec<_>>(), g.search_key)
         };
         cluster_insert(&mut pool, res.conf.clone(), res_inter, res_pos, params.min_rmsd, pool_cap);
 
@@ -1345,7 +1340,7 @@ fn single_search_tpe_shared(
                 let cres = minimize_free(trial, &value_grad, local_iters, free_dofs);
                 let (c_pos, c_inter) = {
                     let g = scratch_g.borrow();
-                    (g.scored_pos.clone(), g.search_key)
+                    (g.atoms.iter().map(|a| a.pos).collect::<Vec<_>>(), g.search_key)
                 };
                 cluster_insert(&mut pool, cres.conf.clone(), c_inter, c_pos, params.min_rmsd, pool_cap);
                 let accept = cres.energy < cur_e
