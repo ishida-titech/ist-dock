@@ -746,7 +746,7 @@ impl LigandModel {
 
             let angle = conf.torsions[f - 1];
             if angle != 0.0 && an >= 1e-9 {
-                let q = UnitQuaternion::from_axis_angle(&Unit::new_normalize(axis), angle);
+                let q = UnitQuaternion::from_axis_angle(&Unit::new_unchecked(ref_axis[f]), angle);
                 let pivot = pos[a1];
                 for &i in &self.subtree[f] {
                     pos[i] = pivot + q * (pos[i] - pivot);
