@@ -4,7 +4,7 @@
 
 Scores match `vina --score_only` to within `<1e-2`. Runs with the same binary, inputs and seed are **bit-for-bit reproducible**.
 
-> Status: research software, `v1.1.6`. Full manual: `MANUAL.md` (written in Japanese).
+> Status: research software, `v1.1.7`. Full manual: `MANUAL.md` (written in Japanese).
 
 ---
 

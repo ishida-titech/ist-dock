@@ -1,14 +1,14 @@
-//! TPE（Tree-structured Parzen Estimator）探索の中核（opt-in 探索モード）。
+//! TPE（Tree-structured Parzen Estimator）探索の中核。
 //!
 //! TPEvina-2.0（PSOVina 派生, CBBio）の TPE を IST-Dock へ移植したもの。探索空間の各次元を
 //! **独立な Gaussian Parzen 混合**でモデル化し、良観測（lower）から候補をサンプリングして
 //! 期待改善（g(x)/l(x) の比）で 1 点を選ぶ。局所最適化には IST の BFGS（`minimize_free`）を再利用する。
 //!
-//! IST 版の意図的な差分（原実装からの逸脱, いずれも移植上必須）:
+//! IST 版の意図的な差分:
 //! - **決定論**: 原実装の TPE サンプリングは `std::random_device` シード（run 毎に非再現。作者も FIXME 明記）。
 //!   本移植は探索全体を seeded `ChaCha8Rng` で駆動し**同一 seed でビット一致**（他モードと同じ IST 方針）。
-//! - **数値**: boost/std の分布・浮動小数演算差、正規乱数は Box–Muller で自前生成のため、原実装とは
-//!   ビット一致しない（=忠実な再実装であり byte clone ではない）。
+//! - **候補生成**: 探索範囲内で正規化した lower 混合の逆累積分布を線形補間する。
+//!   v1.1.6 以前の棄却法とは乱数の消費順が異なる。候補選択の密度比は引き続き Gaussian 混合で計算する。
 //! - **greater 重み**: 出荷版 TPEvina 既定 `bfgs.h` に合わせ**順位ベース** `w(gi)=clamp(gi/(N_g−26),0,1)`
 //!   （gi=greater 内スコア順位, N_g=greater 観測数）。greater が 27 個以上たまると活性化し、g(x) による
 //!   期待改善（g/l 最小化）で `ei_candidates(sample_num)` 個の候補から 1 点を選ぶ。旧移植は `*_7s` 実験変種の
@@ -261,18 +261,62 @@ pub fn warmup_sample<R: Rng>(rng: &mut R, l_limit: &[f64], g_limit: &[f64]) -> V
         .collect()
 }
 
-/// 平均 `mean`・標準偏差 `sigma` の正規乱数（Box–Muller, 外部依存を避け決定論）。
-fn sample_normal<R: Rng>(rng: &mut R, mean: f64, sigma: f64) -> f64 {
-    use std::f64::consts::PI;
-    // u1 ∈ (0,1] で ln(0) を回避。
-    let u1: f64 = 1.0 - rng.r#gen::<f64>();
-    let u2: f64 = rng.r#gen::<f64>();
-    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
-    mean + sigma * z
+const CDF_BINS: usize = 512;
+
+/// lower の混合分布を探索範囲で切断した累積分布表。モデル更新時に各次元で一度だけ作る。
+struct LowerCdf {
+    cdf: Vec<f64>,
+    guide: Vec<u16>,
+}
+
+impl LowerCdf {
+    fn build(lower: &[(f64, f64)], lo: f64, hi: f64) -> Option<Self> {
+        // 旧方式は範囲外ならカーネル選択からやり直すため、混合全体を一度だけ正規化する。
+        // 中点則の共通因子 dx は正規化で相殺される。
+        let dx = (hi - lo) / CDF_BINS as f64;
+        let mut cdf = Vec::with_capacity(CDF_BINS + 1);
+        let mut total = 0.0;
+        cdf.push(0.0);
+        for i in 0..CDF_BINS {
+            let x = lo + (i as f64 + 0.5) * dx;
+            total += mixture_density(lower, x, 1.0);
+            cdf.push(total);
+        }
+        if !total.is_finite() || total <= 0.0 {
+            return None;
+        }
+        for v in &mut cdf {
+            *v /= total;
+        }
+        let mut k = 0;
+        // 確率軸の各区間の左端に対応する CDF の添字から探索を始める。
+        let mut guide = Vec::with_capacity(CDF_BINS);
+        for i in 0..CDF_BINS {
+            let u = i as f64 / CDF_BINS as f64;
+            while cdf[k + 1] <= u {
+                k += 1;
+            }
+            guide.push(k as u16);
+        }
+        Some(Self { cdf, guide })
+    }
+
+    #[inline]
+    fn sample(&self, u: f64, lo: f64, hi: f64) -> f64 {
+        debug_assert!((0.0..1.0).contains(&u));
+        let mut k = self.guide[(u * CDF_BINS as f64) as usize] as usize;
+        while self.cdf[k + 1] <= u {
+            k += 1;
+        }
+        let a = self.cdf[k];
+        let f = (u - a) / (self.cdf[k + 1] - a);
+        (lo + (hi - lo) * ((k as f64 + f) / CDF_BINS as f64)).clamp(lo, hi)
+    }
 }
 
 /// 1 次元分の Parzen カーネル群（値と帯域）。
 struct Dim {
+    lower_cdf: LowerCdf,
     /// lower カーネル（value, sigma）。
     lower: Vec<(f64, f64)>,
     /// greater カーネル（value, sigma, weight）。g(x) 用に上限 `greater_cap` 個へ切詰め済み。
@@ -303,19 +347,6 @@ fn kernel_sigma(sorted_vals: &[f64], k: usize, lo: f64, hi: f64, n_div: usize) -
     };
     let min_sigma = range / (1 + n_div) as f64;
     raw.max(min_sigma).min(range)
-}
-
-/// lower 混合から 1 点サンプル: カーネルを一様に選び、その周りで正規サンプル（範囲外は再サンプル）。
-#[inline]
-fn draw_lower<R: Rng>(rng: &mut R, lower: &[(f64, f64)], lo: f64, hi: f64) -> f64 {
-    loop {
-        let k = rng.gen_range(0..lower.len());
-        let (val, sigma) = lower[k];
-        let param = sample_normal(rng, val, sigma);
-        if param >= lo && param <= hi {
-            return param;
-        }
-    }
 }
 
 /// 1 次元の Gaussian 混合密度を `param` で評価（equal-weight, lower 用）。
@@ -353,7 +384,8 @@ impl TpeModel {
     }
 
     /// 観測 `obs` からモデルを構築する。`_iter`（提案カウンタ）は順位ベース greater 重みでは不要だが、
-    /// 呼び出し側の互換のため残す。観測が 2 点未満のときは `None`（呼び出し側はウォームアップにフォールバック）。
+    /// 呼び出し側の互換のため残す。観測が 2 点未満または CDF を正規化できないときは
+    /// `None` を返し、呼び出し側はウォームアップにフォールバックする。
     pub fn build(
         obs: &[Obs],
         p: &TpeParams,
@@ -412,7 +444,11 @@ impl TpeModel {
                 .map(|k| (gvw[k].0, kernel_sigma(&gv, k, lo, hi, n_div), gvw[k].1))
                 .take(p.greater_cap)
                 .collect();
-            dims.push(Dim { lower, greater });
+            dims.push(Dim {
+                lower_cdf: LowerCdf::build(&lower, lo, hi)?,
+                lower,
+                greater,
+            });
         }
         Some(TpeModel {
             dims,
@@ -442,18 +478,21 @@ impl TpeModel {
                 .dims
                 .iter()
                 .enumerate()
-                .map(|(j, d)| draw_lower(rng, &d.lower, l_limit[j], g_limit[j]))
+                .map(|(j, d)| {
+                    d.lower_cdf
+                        .sample(rng.r#gen::<f64>(), l_limit[j], g_limit[j])
+                })
                 .collect();
         }
 
         let dim = self.dims.len();
         let m = p.ei_candidates.max(1);
-        // 乱数の順序と消費量は維持し、候補を先にすべて作る。
+        // 密度評価の打ち切りで乱数消費量が変わらないように、候補を先にすべて作る。
         let mut params = vec![vec![0.0f64; m]; dim];
         for (j, d) in self.dims.iter().enumerate() {
             let (lo, hi) = (l_limit[j], g_limit[j]);
             for x in &mut params[j] {
-                *x = draw_lower(rng, &d.lower, lo, hi);
+                *x = d.lower_cdf.sample(rng.r#gen::<f64>(), lo, hi);
             }
         }
 
@@ -535,6 +574,43 @@ mod tests {
     }
 
     #[test]
+    fn lower_cdf_conditions_the_whole_mixture_on_the_bounds() {
+        // 一方の中心が境界にあるので、切断後の質量比はほぼ 1:2 になる。
+        // 参照値は H(x) = Φ(x/0.1) + Φ((x−0.5)/0.1) に対する
+        // u = (H(x)−H(0))/(H(1)−H(0))。Φ は標準正規分布の CDF。
+        let cdf = LowerCdf::build(&[(0.0, 0.1), (0.5, 0.1)], 0.0, 1.0).unwrap();
+        for (u, x) in [
+            (0.1276437636494246, 0.05),
+            (0.2275841740890178, 0.10),
+            (0.4390823651769017, 0.40),
+            (0.6666665392659193, 0.50),
+            (0.8942299807301616, 0.60),
+        ] {
+            let actual = cdf.sample(u, 0.0, 1.0);
+            assert!((actual - x).abs() < 1e-5, "u={u}: {actual} vs {x}");
+        }
+    }
+
+    #[test]
+    fn lower_cdf_handles_tails_and_guide_boundaries() {
+        // 裾で累積値が丸めにより同じになる場合も、正の幅を持つ区間を選ぶ。
+        let cdf = LowerCdf::build(&[(-2.0, 0.3)], -2.0, 1.0).unwrap();
+        let mut prev = cdf.sample(0.0, -2.0, 1.0);
+        assert_eq!(prev, -2.0);
+        for i in 1..=CDF_BINS {
+            let end = i as f64 / CDF_BINS as f64;
+            for u in [end.next_down(), end] {
+                if u < 1.0 {
+                    let x = cdf.sample(u, -2.0, 1.0);
+                    assert!((prev..=1.0).contains(&x), "u={u}: {prev} -> {x}");
+                    prev = x;
+                }
+            }
+        }
+        assert!(LowerCdf::build(&[(1e6, 1.0)], -2.0, 1.0).is_none());
+    }
+
+    #[test]
     fn model_build_and_sample_in_bounds() {
         let (l, g) = bounds(Vec3::zeros(), Vec3::new(10.0, 10.0, 10.0), 1); // dim=7
         let p = TpeParams::default();
@@ -604,7 +680,8 @@ mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(42);
         let mut reference = rng.clone();
         let lower = vec![(0.0, 1.0)];
-        let mut draw = || draw_lower(&mut reference, &lower, -2.0, 2.0);
+        let lower_cdf = LowerCdf::build(&lower, -2.0, 2.0).unwrap();
+        let mut draw = || lower_cdf.sample(reference.r#gen::<f64>(), -2.0, 2.0);
         let xs = [draw(), draw(), draw(), draw()];
         let ys = [draw(), draw(), draw(), draw()];
 
@@ -614,8 +691,16 @@ mod tests {
         assert!(xs[1..].iter().all(|&x| mixture_density_weighted(&greater, x) == 0.0));
         let model = TpeModel {
             dims: vec![
-                Dim { lower: lower.clone(), greater },
-                Dim { lower, greater: vec![(0.0, 1.0, 1.0)] },
+                Dim {
+                    lower_cdf,
+                    lower: lower.clone(),
+                    greater,
+                },
+                Dim {
+                    lower_cdf: LowerCdf::build(&lower, -2.0, 2.0).unwrap(),
+                    lower,
+                    greater: vec![(0.0, 1.0, 1.0)],
+                },
             ],
             greater_active: true,
         };
