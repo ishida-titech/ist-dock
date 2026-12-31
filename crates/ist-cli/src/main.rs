@@ -4,7 +4,10 @@
 //!   score  — 固定ポーズの Vina 互換スコア評価（`vina --score_only` 相当）
 //!   dock   — 単一リガンドを探索してベストポーズを出力
 //!   screen — クラスタライブラリを一括ドッキングしてランキング出力
+//!   augmented — 同一骨格の代表ポーズから類縁体のスコアを推定
 //!   pack   — TOML マニフェスト＋PDBQT ライブラリを memmap バイナリに変換
+
+mod augmented;
 
 use std::path::PathBuf;
 
@@ -107,6 +110,8 @@ enum Command {
         #[arg(long)]
         trace: Option<PathBuf>,
     },
+    /// Estimate scores by transferring poses between ligands with a shared scaffold.
+    Augmented(augmented::Args),
     /// Dock every ligand in a cluster library and write a ranking (batch screening).
     #[command(about = "Screen a cluster library and rank it  [args: <CONFIG.toml> <RECEPTOR.pdbqt> <LIBRARY.toml>]")]
     Screen {
@@ -203,6 +208,7 @@ fn main() -> Result<()> {
             &receptor, &ligand, native.as_deref(), &config, out.as_deref(), local_only, skip_cos,
             search, skip_local, grid_lut, ranking, seed, trace,
         ),
+        Command::Augmented(args) => augmented::run(args),
         Command::Screen {
             receptor,
             library,

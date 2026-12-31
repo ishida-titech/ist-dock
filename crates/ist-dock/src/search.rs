@@ -4,6 +4,8 @@
 //! Metropolis 受理」を繰り返し、複数の独立 run で最良ポーズを探す。`rand_chacha` の
 //! 固定シードで完全に決定論的。
 
+pub mod augmented;
+
 use std::cell::RefCell;
 
 use ist_core::geometry::{rmsd_below, Vec3};

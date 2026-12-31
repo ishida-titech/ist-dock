@@ -4,7 +4,7 @@
 
 Scores match `vina --score_only` to within `<1e-2`. Runs with the same binary, inputs and seed are **bit-for-bit reproducible**.
 
-> Status: research software, `v1.1.7`. Full manual: `MANUAL.md` (written in Japanese).
+> This research branch adds [`augmented`](MANUAL.md#augmented) to `v1.1.7`. The [full manual](MANUAL.md) is in Japanese.
 
 ---
 
@@ -52,6 +52,37 @@ ist-dock screen run.toml receptor.pdbqt library.toml --out ranking.tsv
 `library.toml` lists the ligands. Each entry may be a standalone molecule (a "singleton" cluster = independent full docking) or a scaffold cluster with a seed + children. See `MANUAL.md` §2.3.
 
 For `dock` and `screen`, use `--grid-lut on` to speed up grid construction with a 64 KiB lookup table for the Gaussian terms. Use `--grid-lut off` to restore direct evaluation of those terms (the default). The CLI overrides `[run] grid_lut`. The approximation can change rounding during search. It leaves direct scoring and final refinement unchanged.
+
+### 4. Estimate scores for analog series
+
+Use `augmented` to shortlist compounds with a common ring scaffold. It transfers poses from representative ligands, refines each analog and scores it with the same function as ordinary docking. Prepare a manifest once from Meeko ligand PDBQTs, numeric scaffold IDs, a receptor and a search box. Preparation needs Python 3.10+, RDKit and NumPy. See [MANUAL.md §2.5](MANUAL.md#augmented) for the input schema, search settings and benchmark results.
+
+```sh
+export RAYON_NUM_THREADS=20 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+python tools/prepare_augmented.py --library library --target receptor --out analogs.tsv --jobs 20
+# Two short, independent estimates followed by ordinary docking on the top 5%.
+./target/release/ist-dock augmented analogs.tsv --out estimated.tsv \
+    --seeds 7,137 --share-reps off --rep-steps 256 \
+    --donors 6 --mutations 64 --random-starts 6 --polish-modes 1 \
+    --redock-out confirmed.tsv --redock-percent 5 --seed 42
+```
+
+`estimated.tsv` ranks every ligand by its lowest score across the two seeds.
+The `winner_seed` column identifies the run that supplied its pose. The last
+line of the command is optional. It writes the reranked shortlist to
+`confirmed.tsv` using seed 42. Add `--poses-out best.pdbqt` to save the top
+poses from the confirmed ranking, or from the estimates if you skip confirmation.
+
+- `--share-reps off` (default) docks the same representatives and auxiliaries
+  afresh for each seed. Set it to `on` to reuse the first seed's poses and
+  fitted starting positions across repeats. This saves time but can reduce
+  the number of top compounds recovered.
+- Use `--repeats N` for consecutive seeds starting at `--seed`. The default
+  is one estimate. The `standard`, `light` and `tiny` presets for `--effort`
+  control each child search. Set the representative and auxiliary budgets
+  separately with `--rep-steps` and `--aux-steps`.
+- Check shortlist recall on a sample of your target library with an independent
+  reference run, `./target/release/ist-dock augmented analogs.tsv --full --seed 42 --out reference.tsv`.
 
 ### Minimal `run.toml`
 
